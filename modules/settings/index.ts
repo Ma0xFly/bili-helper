@@ -1,7 +1,8 @@
-// settings 单一来源：AI 配置只存 chrome.storage.sync 的 aiAssistantSettings 键，
+// settings 单一来源：AI 配置只存 browser.storage.sync 的 aiAssistantSettings 键，
 // 唯一读写走 readAiSettings()/writeAiSettings()；其他层禁止直接 storage.get 该键自造形状。
 
 import type { ApiFormat } from '../ai/llm/client'
+import { browser } from '../shared/browser'
 
 export type { ApiFormat }
 
@@ -130,8 +131,8 @@ function normalizeSettings(raw: unknown): AiSettings {
 }
 
 export async function readAiSettings(): Promise<AiSettings> {
-  // 对象形入参让 chrome.storage 在键缺失时回填默认值，缺失字段再经 normalizeSettings 收敛。
-  const result = await chrome.storage.sync.get({ [STORAGE_KEY]: DEFAULT_SETTINGS })
+  // 对象形入参让 browser.storage 在键缺失时回填默认值，缺失字段再经 normalizeSettings 收敛。
+  const result = await browser.storage.sync.get({ [STORAGE_KEY]: DEFAULT_SETTINGS })
   return normalizeSettings(result[STORAGE_KEY])
 }
 
@@ -143,7 +144,7 @@ export async function writeAiSettings(partial: Partial<AiSettings>): Promise<AiS
   const run = async (): Promise<AiSettings> => {
     const current = await readAiSettings()
     const next = normalizeSettings({ ...current, ...partial })
-    await chrome.storage.sync.set({ [STORAGE_KEY]: next })
+    await browser.storage.sync.set({ [STORAGE_KEY]: next })
     return next
   }
   const chained = writeChain.then(run, run)

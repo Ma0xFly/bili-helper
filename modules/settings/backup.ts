@@ -14,6 +14,7 @@ import { readAiSettings, writeAiSettings } from './index'
 import type { AiSettings } from './index'
 import { readAiProfiles } from './profiles'
 import type { AiProfile } from './profiles'
+import { browser } from '../shared/browser'
 import {
   AD_FEEDBACK_STORAGE_KEY,
   normalizeAdFeedback,
@@ -58,7 +59,7 @@ export async function buildBackup(
   const now = options.now ?? (() => new Date())
   const settings = await readAiSettings()
   const profiles = await readAiProfiles()
-  const raw = (await chrome.storage.local.get(null)) as Record<string, unknown>
+  const raw = (await browser.storage.local.get(null)) as Record<string, unknown>
   const feedbackRaw = isRecord(raw[AD_FEEDBACK_STORAGE_KEY]) ? raw[AD_FEEDBACK_STORAGE_KEY] : {}
   const adFeedback: Record<string, AdFeedback> = {}
   for (const [key, value] of Object.entries(feedbackRaw)) {
@@ -163,7 +164,7 @@ export async function applyBackup(payload: unknown): Promise<ImportSummary> {
           isRecord(profile) && profile.name !== '' && isRecord(profile.settings),
       )
       if (valid.length > 0) {
-        await chrome.storage.sync.set({ aiAssistantProfiles: valid })
+        await browser.storage.sync.set({ aiAssistantProfiles: valid })
         applied.push(`配置方案 ${valid.length} 套`)
       }
     } catch {
@@ -209,7 +210,7 @@ export async function applyBackup(payload: unknown): Promise<ImportSummary> {
 
   // 5) 误判反馈：按视频条目合并（同 bvid:cid 以备份为准）。
   if (isRecord(source.adFeedback)) {
-    const existing = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
+    const existing = (await browser.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
     const map: Record<string, AdFeedback> = {}
     for (const [key, value] of Object.entries(
       isRecord(existing[AD_FEEDBACK_STORAGE_KEY]) ? (existing[AD_FEEDBACK_STORAGE_KEY] as Record<string, unknown>) : {},
@@ -226,7 +227,7 @@ export async function applyBackup(payload: unknown): Promise<ImportSummary> {
     }
     if (count > 0) {
       try {
-        await chrome.storage.local.set({ [AD_FEEDBACK_STORAGE_KEY]: map })
+        await browser.storage.local.set({ [AD_FEEDBACK_STORAGE_KEY]: map })
         applied.push(`广告误判反馈 ${count} 个视频`)
       } catch {
         skipped.push('广告误判反馈（写入失败）')
