@@ -4,7 +4,8 @@
 // 读失败视为未命中、写失败静默吞掉——缓存是加速器，绝不把检索链路带崩。
 import { browser } from '../../shared/browser'
 
-const CACHE_PREFIX = 'biliHelperRagVectorCache:'
+/** 存储键前缀；导出供服务端存储层识别「哪些键算向量缓存」（LRU 只治理这一族键）。 */
+export const CACHE_PREFIX = 'biliHelperRagVectorCache:'
 const WINDOW_PREFIX = `${CACHE_PREFIX}windows:`
 const CORPUS_PREFIX = `${CACHE_PREFIX}corpus:`
 
@@ -78,16 +79,41 @@ export async function writeVectors(key: string, entry: VectorCacheEntry): Promis
 }
 
 /**
- * 换视频（bvid:cid 变化）时清理旧窗口向量键：避免旧视频的字幕缓存无期限堆积。
+ * 窗口向量的缓存作用域：嵌入模型 + 端点。同名模型在不同端点其实是不同向量空间（ADR-0005），
+ * 所以「按作用域清理」必须两个维度一起比，不能只看模型名。
+ */
+export interface WindowVectorScope {
+  model: string
+  baseUrl: string
+}
+
+/**
+ * 换视频时清理旧窗口向量键：
+ * - 默认（浏览器直连）：同一时间只看一个视频，按当前视频清理其他视频的键，避免旧字幕缓存把
+ *   `browser.storage.local` 配额打满（配额满会连带用户词库写失败）。
+ * - 服务端多用户：传 `keepScope`（当前嵌入模型 + 端点）后改为按模型/端点维度清理——同一 scope 下
+ *   各用户的视频窗口向量都保留（不能被别人的换视频清掉），只有换模型/端点后的旧键被回收；
+ *   总量由 server 的 LRU 条数上限兜底。
+ *
  * 读取失败/清理失败都静默，不影响检索链路。
  */
-export async function pruneStaleWindowVectors(currentVideoKey: string): Promise<void> {
+export async function pruneStaleWindowVectors(
+  currentVideoKey: string,
+  options: { keepScope?: WindowVectorScope } = {},
+): Promise<void> {
   try {
+    const keepScope = options.keepScope
+    // scope 字段不完整（端点还没配好）时不清理：此时无法判定哪些键属于旧作用域，宁可留到配好后。
+    if (keepScope && (keepScope.model === '' || keepScope.baseUrl === '')) return
     const all = await browser.storage.local.get(null)
-    const currentPrefix = `${WINDOW_PREFIX}${currentVideoKey}:`
-    const stale = Object.keys(all).filter(
-      (key) => key.startsWith(WINDOW_PREFIX) && !key.startsWith(currentPrefix),
-    )
+    const stale = Object.keys(all).filter((key) => {
+      if (!key.startsWith(WINDOW_PREFIX)) return false
+      if (keepScope) {
+        // 键格式 `windows:{bvid}:{cid}:{model}:{baseUrl}`：model/baseUrl 在尾部，按完整后缀判作用域。
+        return !key.endsWith(`:${keepScope.model}:${keepScope.baseUrl}`)
+      }
+      return !key.startsWith(`${WINDOW_PREFIX}${currentVideoKey}:`)
+    })
     if (stale.length > 0) {
       await browser.storage.local.remove(stale)
     }

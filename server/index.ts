@@ -32,6 +32,7 @@ try {
 
 const storage = installStorageShim({
   file: config.storageFile,
+  maxCacheEntries: config.cacheMaxEntries,
   onError: (phase, error) => {
     log(
       `向量缓存${phase === 'read' ? '读取' : '写入'}失败（下次访问重算，不影响服务）：${
@@ -66,7 +67,7 @@ server.listen(config.port, config.host, () => {
   log(
     `已启动 http://${config.host}:${config.port} · 路径 /ai/{ad-detection,summary,chat,health} · 缓存${
       config.storageFile === '' ? '在内存（重启后重算）' : `落盘 ${config.storageFile}`
-    }`,
+    } · LRU 上限 ${config.cacheMaxEntries} 条`,
   )
   if (config.token === '') {
     log('注意：未设置 AI_SERVER_TOKEN，任何能访问该端口的人都能调用，仅建议本机或内网使用')
@@ -94,8 +95,10 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       void storage.flush().finally(() => process.exit(0))
     })
     server.closeIdleConnections?.()
-    // 连接迟迟不放（对端挂起的长流）也要能退出去，别让进程挂着。
-    setTimeout(() => process.exit(0), 3000).unref()
+    // 连接迟迟不放（对端挂起的长流）也要能退出去，但退出前仍把去抖中的缓存落盘冲出去（保底 flush）。
+    setTimeout(() => {
+      void storage.flush().finally(() => process.exit(0))
+    }, 3000).unref()
   })
 }
 

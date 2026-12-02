@@ -37,6 +37,7 @@ import { rankWindowsByLexical } from './bm25'
 import { chunkSubtitleWindows } from './vector'
 import type { SubtitleWindow } from './vector'
 import { rankWindowsByVector } from './vector'
+import type { WindowVectorScope } from './cache'
 import { effectiveCorpusDetailed, recordUserCorpusHits } from './user-corpus'
 import { DANMAKU_AD_TERMS, danmakuDistinctHitCounts, rankWindowsByDanmaku } from './danmaku-signal'
 import { rrfFuse } from './rrf'
@@ -45,6 +46,11 @@ import { recordAiFailure } from '../diagnostics-log'
 export interface DetectHooks {
   /** 向量端点（/embeddings）不可用、退纯词表检索时回调；同一次检测最多触发一次。 */
   onVectorFallback?: () => void
+  /**
+   * 窗口向量缓存的清理作用域（当前嵌入模型 + 端点）。缺省 = 浏览器策略（换视频清旧视频的键）；
+   * 服务端多用户传入后改为按模型/端点清理，同 scope 下各视频保留（详见 cache.ts 的 prune 说明）。
+   */
+  windowVectorCacheScope?: WindowVectorScope
 }
 
 /** 小转大：命中窗口两边回取的父级上下文秒数。 */
@@ -426,7 +432,14 @@ export async function runRagDetect(
   let vectorHintFired = false
   if (!input.signal?.aborted && windows.length > 0) {
     try {
-      const ranked = await rankWindowsByVector(windows, video, embedEndpoint, input.signal, corpus)
+      const ranked = await rankWindowsByVector(
+        windows,
+        video,
+        embedEndpoint,
+        input.signal,
+        corpus,
+        hooks.windowVectorCacheScope,
+      )
       vectorRankedIndexes = ranked.map((item) => item.index)
     } catch (error) {
       if (isAbortError(error) || input.signal?.aborted) throw error

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_CACHE_MAX_ENTRIES,
   DEFAULT_HOST,
   DEFAULT_MAX_BODY_BYTES,
   DEFAULT_PORT,
@@ -51,6 +52,20 @@ describe('readServerConfig（环境变量 → 设置）', () => {
     const config = readServerConfig({ AI_SERVER_MAX_BODY_BYTES: '-5' })
     expect(config.maxBodyBytes).toBe(DEFAULT_MAX_BODY_BYTES)
     expect(readServerConfig({ PORT: '9000' }).port).toBe(9000)
+  })
+
+  it('向量缓存 LRU 条数上限：可配置，缺省/非法回落默认值', () => {
+    // 多用户长跑必须默认有界：不配置也生效。
+    expect(readServerConfig({}).cacheMaxEntries).toBe(DEFAULT_CACHE_MAX_ENTRIES)
+    expect(readServerConfig({ AI_SERVER_CACHE_MAX_ENTRIES: '500' }).cacheMaxEntries).toBe(500)
+    expect(readServerConfig({ AI_SERVER_CACHE_MAX_ENTRIES: ' 12 ' }).cacheMaxEntries).toBe(12)
+    // 0/负数/非数字不产生「0 条上限」把缓存全清空的灾难配置，回落默认。
+    for (const raw of ['0', '-1', 'abc', '1.5', '  ']) {
+      expect(
+        readServerConfig({ AI_SERVER_CACHE_MAX_ENTRIES: raw }).cacheMaxEntries,
+        `AI_SERVER_CACHE_MAX_ENTRIES=${JSON.stringify(raw)}`,
+      ).toBe(DEFAULT_CACHE_MAX_ENTRIES)
+    }
   })
 
   it('PORT 写错直接拒绝启动并点名变量，而不是静默落到默认端口', () => {

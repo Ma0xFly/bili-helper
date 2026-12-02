@@ -8,6 +8,11 @@ export const DEFAULT_PORT = 8787
 export const DEFAULT_HOST = '127.0.0.1'
 /** 字幕+弹幕全量上传，长视频能到几 MB；上限给足但要有，防无限请求体打爆内存。 */
 export const DEFAULT_MAX_BODY_BYTES = 24 * 1024 * 1024
+/**
+ * 向量缓存 LRU 条数上限默认值（语料向量 + 各视频窗口条目合计）。多用户/长跑默认就必须有界：
+ * 一条窗口向量是几十个浮点数组（百 KB 到 MB 级），不设上限时换视频/换模型只会越堆越多。
+ */
+export const DEFAULT_CACHE_MAX_ENTRIES = 200
 
 export interface ServerConfig {
   /** 交给能力层的设置：mode 固定 local（服务端自己跑 RAG + 直连模型端点）。 */
@@ -20,6 +25,8 @@ export interface ServerConfig {
   host: string
   /** 向量缓存落盘文件；为空则用内存缓存（重启后重算）。 */
   storageFile: string
+  /** 向量缓存 LRU 条数上限（超出按最久未用驱逐）；恒为正整数。 */
+  cacheMaxEntries: number
 }
 
 function envString(
@@ -34,6 +41,21 @@ function envString(
 function envInt(env: Record<string, string | undefined>, key: string, fallback: number): number {
   const parsed = Number(env[key])
   return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback
+}
+
+/**
+ * 条数类上限必须是显式正整数：写错回落默认可以接受，但绝不能把「0 条上限」当成合法配置——
+ * 那会让每次请求都清空缓存重算向量，比不设上限更糟。
+ */
+function envPositiveInt(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number,
+): number {
+  const raw = env[key]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const parsed = Number(raw.trim())
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
 }
 
 /**
@@ -76,6 +98,7 @@ export function readServerConfig(
     port: envPort(env),
     host: envString(env, 'AI_SERVER_HOST', DEFAULT_HOST),
     storageFile: envString(env, 'AI_SERVER_STORAGE_FILE'),
+    cacheMaxEntries: envPositiveInt(env, 'AI_SERVER_CACHE_MAX_ENTRIES', DEFAULT_CACHE_MAX_ENTRIES),
   }
 }
 

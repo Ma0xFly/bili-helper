@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { createLruLimitedStorage } from './cache-lru'
 
 type Store = Record<string, unknown>
 type GetKeys = string | string[] | Record<string, unknown> | null | undefined
@@ -181,14 +182,21 @@ export interface StorageShimOptions {
   /** 落盘文件；为空则用内存存储。 */
   file?: string
   onError?: (phase: 'read' | 'write', error: unknown) => void
+  /** 向量缓存 LRU 条数上限；缺省/非正数不限制（生产由 config 保证正整数）。 */
+  maxCacheEntries?: number
 }
 
 /** 安装全局 chrome.storage 替身（local 真实存储，sync/session 内存占位）。返回值带 flush，退出钩子用。 */
 export function installStorageShim(options: StorageShimOptions = {}): FileStorage {
-  const local =
+  const base =
     options.file && options.file !== ''
       ? createFileStorage({ file: options.file, onError: options.onError })
       : createMemoryStorage()
+  // 有界性只加在服务端存储层（端上 chrome.storage.local 有自己的配额策略，不走这条路径）。
+  const local =
+    options.maxCacheEntries !== undefined && options.maxCacheEntries > 0
+      ? createLruLimitedStorage(base, options.maxCacheEntries)
+      : base
   const target = globalThis as { chrome?: unknown }
   target.chrome = {
     storage: {
