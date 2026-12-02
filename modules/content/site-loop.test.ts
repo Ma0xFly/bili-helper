@@ -6,6 +6,8 @@ import {
   SITE_FALLBACK_MS,
   SITE_SETTLE_MS,
   SiteLoop,
+  formatStartupDiagnostic,
+  formatWakeDiagnostic,
   type SiteWakeReason,
 } from './site-loop'
 import { ROUTE_EVENT_NAME } from '../shared/route-events'
@@ -210,5 +212,41 @@ describe('SiteLoop', () => {
     expect(() => loop.start()).not.toThrow()
     expect(timers.pending()).toHaveLength(1)
     loop.stop()
+  })
+})
+
+describe('诊断文案（启动耗时 / 周期唤醒计数）', () => {
+  it('启动耗时文案含毫秒数且带统一前缀，取整不出现小数', () => {
+    const text = formatStartupDiagnostic(123.6)
+    expect(text).toContain('[bili-helper]')
+    expect(text).toContain('124ms')
+    expect(text).toContain('事件驱动 + 8s 兜底')
+  })
+
+  it('唤醒计数文案包含完整统计（总数/分因/停表态），便于真机前后对比', () => {
+    const text = formatWakeDiagnostic({
+      total: 7,
+      byReason: {
+        start: 1,
+        settle: 0,
+        fallback: 2,
+        loadedmetadata: 1,
+        durationchange: 0,
+        play: 1,
+        pause: 1,
+        visibilitychange: 0,
+        fullscreenchange: 0,
+        route: 1,
+      },
+      paused: false,
+    })
+    expect(text).toContain('唤醒计数')
+    expect(text).toContain('"total":7')
+    expect(text).toContain('"fallback":2')
+    expect(text).toContain('"paused":false')
+  })
+
+  it('负耗时（时钟回拨）按 0 处理，不打印负数', () => {
+    expect(formatStartupDiagnostic(-5)).toContain('0ms')
   })
 })

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // 原生进度条标记注入测试：注入/重注入/dispose 零残留、渲染几何、回退标志、悬停提示。
-// #18 起：命中区（±6px 点击段起点，不吞原生拖拽）、按 key 增量渲染、事件驱动重注入、
+// 覆盖：命中区（±6px 点击段起点，不吞原生拖拽）、按 key 增量渲染、事件驱动重注入、
 // 悬停 rAF 合并 + bar rect 缓存（与原生控制层同源的显隐门）。
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -254,7 +254,7 @@ describe('NativeMarksInjector 注入与生命周期', () => {
     const replacement = nativeBar()
     playerContainer.append(replacement.bar)
     bar.remove()
-    injector.wake('route') // 主世界路由事件/loadedmetadata 等事件拍
+    injector.wake() // 主世界路由事件/loadedmetadata 等事件拍
     expect(replacement.bar.querySelector('.bhx-marks')).not.toBeNull()
     expect(ui.nativeMarksActive).toBe(true)
     injector.dispose()
@@ -323,7 +323,7 @@ describe('NativeMarksInjector 注入与生命周期', () => {
     injector.start()
     expect(timers.pending()).toBe(0) // 隐藏：不排兜底
     hidden = false
-    injector.wake('visibilitychange')
+    injector.wake()
     expect(timers.pending()).toBe(1)
     injector.dispose()
   })
@@ -355,14 +355,18 @@ describe('命中区（点击段起点，不吞原生拖拽）', () => {
     return { bar, container, ...harness }
   }
 
-  it('章节刻度 ±6px 命中区：落位/宽度符合，点击 seek 到章节起点', () => {
-    const { container, seek, injector } = hitTestSetup()
+  it('章节刻度 ±6px 命中区：落位/宽度符合，点击 seek 到章节起点且不冒泡给原生条二次 seek', () => {
+    const { bar, container, seek, injector } = hitTestSetup()
     const hit = container.querySelector('.bhx-hit-chapter') as HTMLElement
     expect(hit).not.toBeNull()
     expect(hit.style.left).toBe('calc(60% - 6px)')
     expect(hit.style.width).toBe('12px')
+    // 命中区在原生条内部：阻止 click 冒泡，避免 B 站自己的 handler 按指针位置再 seek 一次。
+    const nativeClick = vi.fn()
+    bar.addEventListener('click', nativeClick)
     hit.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     expect(seek).toHaveBeenCalledWith(60)
+    expect(nativeClick).not.toHaveBeenCalled()
     injector.dispose()
   })
 
@@ -536,6 +540,26 @@ describe('悬停提示', () => {
     expect(ui.barHover.active).toBe(true)
     visible = false
     injector.syncHoverVisibility()
+    expect(ui.barHover.active).toBe(false)
+    injector.dispose()
+  })
+
+  it('控制层淡出（class/style 变化触发，指针静止）时立即收起提示', async () => {
+    const { bar } = nativeBar()
+    playerContainer.append(bar)
+    stubRects(bar)
+    ui.marks = [AD]
+    let visible = true
+    const { injector, frames } = makeInjector({ isBarVisible: () => visible })
+    injector.sync()
+    bar.dispatchEvent(new MouseEvent('mousemove', { clientX: 900 * 0.25, clientY: 582 }))
+    frames.flushFrame()
+    expect(ui.barHover.active).toBe(true)
+    // 指针不动、也没有任何站点事件：控制层只是被切了显隐 class（B 站原生行为）。
+    visible = false
+    playerContainer.classList.add('bpx-player-controls-hidden')
+    await Promise.resolve()
+    await Promise.resolve()
     expect(ui.barHover.active).toBe(false)
     injector.dispose()
   })

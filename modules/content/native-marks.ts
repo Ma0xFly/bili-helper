@@ -53,6 +53,8 @@ const CHAPTER_HOVER_PX = 8
 const HOVER_GRACE_MS = 500
 /** 兜底同步节拍：页面隐藏时停表，事件漏掉的极端情况由它自愈。 */
 const SYNC_FALLBACK_MS = 8_000
+/** 控制层显隐观察的最大上溯层数：播放器容器找不到时兜底，避免观察整棵 document。 */
+const VISIBILITY_LAYER_LIMIT = 6
 
 const NATIVE_MARKS_CSS = `
 .${CONTAINER_CLASS} {
@@ -183,7 +185,7 @@ export class NativeMarksInjector {
   }
 
   /** 事件唤醒（媒体事件/全屏/可见性/SPA 路由）：立即重找条并重排兜底。 */
-  wake(_reason?: string): void {
+  wake(): void {
     if (!this.running) return
     this.invalidateBarRect()
     this.sync()
@@ -215,7 +217,7 @@ export class NativeMarksInjector {
     this.emitHover(null)
   }
 
-  /** 控制层显隐同步（站点事件唤醒时调用）：控制层不可见 → 提示立即收起。 */
+  /** 控制层显隐同步：控制层不可见 → 提示立即收起。事件唤醒与 DOM 观察（class/style 切换）都走这里。 */
   syncHoverVisibility(): void {
     if (!this.isBarVisible()) {
       this.clearHideTimer()
@@ -249,7 +251,7 @@ export class NativeMarksInjector {
       return
     }
     this.fallbackLogged = false
-    this.render(bar, marks, chapters, dark)
+    this.render(marks, chapters, dark)
   }
 
   // ---------- 注入生命周期 ----------
@@ -300,16 +302,42 @@ export class NativeMarksInjector {
     this.styleElement = style
   }
 
-  /** 盯住进度条子树：注入节点被 B 站移除时在同一微任务内重注入。 */
+  /**
+   * 盯住进度条子树与控制层显隐：注入节点被 B 站移除时在同一微任务内重注入；
+   * 控制层切 class/style 淡出时（指针可能静止不动）也立即同步悬停提示收起。
+   */
   private watchBar(bar: HTMLElement): void {
     this.barObserver?.disconnect()
     const observer = createMutationBatch(() => {
+      // 悬停提示与原生控制层同源：显隐变化事件驱动之外，DOM 属性变化也要即时跟上。
+      this.syncHoverVisibility()
       if (this.container?.isConnected) return
       this.invalidateBarRect()
       this.sync()
     })
     observer.observe(bar, { childList: true })
+    for (const layer of this.visibilitySources(bar)) {
+      observer.observe(layer, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+      })
+    }
     this.barObserver = observer
+  }
+
+  /** 控制层显隐来源：进度条向上到播放器容器（之间任一层切显隐都会影响条可见性）。 */
+  private visibilitySources(bar: HTMLElement): HTMLElement[] {
+    const layers: HTMLElement[] = [bar]
+    const video = this.deps.getVideo()
+    const boundary = video ? this.deps.player.findPlayerContainer(video) : null
+    let node = bar.parentElement
+    // 播放器容器找不到时（页面结构异常）上溯层数设上限，避免把整个 document 都挂上观察器。
+    while (node && layers.length <= VISIBILITY_LAYER_LIMIT) {
+      layers.push(node)
+      if (node === boundary) break
+      node = node.parentElement
+    }
+    return layers
   }
 
   private injectGeometryListeners(): void {
@@ -334,7 +362,7 @@ export class NativeMarksInjector {
 
   // ---------- 增量渲染 ----------
 
-  private render(bar: HTMLElement, marks: AdMarkState[], chapters: ChapterMarkState[], dark: boolean): void {
+  private render(marks: AdMarkState[], chapters: ChapterMarkState[], dark: boolean): void {
     const container = this.container
     if (!container) return
     if (dark) container.dataset.bhxDark = 'true'
@@ -379,7 +407,6 @@ export class NativeMarksInjector {
       el.remove()
       this.nodes.delete(id)
     }
-    void bar
   }
 
   private upsert(container: HTMLElement, id: string, className: string): HTMLElement {
@@ -400,7 +427,7 @@ export class NativeMarksInjector {
       el.className = className
       el.style.background = 'transparent'
       el.style.border = 'none'
-      el.addEventListener('click', () => this.handleHitClick(el as HTMLElement))
+      el.addEventListener('click', (event) => this.handleHitClick(el as HTMLElement, event))
       container.appendChild(el)
       this.nodes.set(id, el)
     }
@@ -408,9 +435,12 @@ export class NativeMarksInjector {
     return el
   }
 
-  private handleHitClick(el: HTMLElement): void {
+  private handleHitClick(el: HTMLElement, event: MouseEvent): void {
     const start = Number(el.dataset.start)
     if (!Number.isFinite(start)) return
+    // 命中区在原生条内部：不阻断冒泡会让 B 站自己的 click 处理按指针位置再 seek 一次，
+    // 覆盖「跳段起点」的精确语义（拖拽走 mousedown/mousemove，不受 click 冒泡影响）。
+    event.stopPropagation()
     this.deps.seek?.(start)
   }
 

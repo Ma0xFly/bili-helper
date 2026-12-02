@@ -11,8 +11,16 @@ import { AdSkipController } from '../../modules/content/ad-skip-controller'
 import type { PlayerAdapter, TimerApi } from '../../modules/content/ad-skip-controller'
 import { barEffectivelyVisible, MarksBoxTracker } from '../../modules/content/marks-box'
 import { NativeMarksInjector } from '../../modules/content/native-marks'
-import { SiteLoop, type SiteWakeReason } from '../../modules/content/site-loop'
-import { syncOverlayGeometry } from '../../modules/content/overlay-geometry'
+import {
+  SiteLoop,
+  formatStartupDiagnostic,
+  formatWakeDiagnostic,
+  type SiteWakeReason,
+} from '../../modules/content/site-loop'
+import {
+  OverlayGeometryTracker,
+  syncOverlayGeometry,
+} from '../../modules/content/overlay-geometry'
 import { createMutationBatch } from '../../modules/shared/mutation-batch'
 import { formatCompactTime } from '../../modules/content/logic'
 import { readAdFeedback, writeAdFeedback } from '../../modules/content/ad-feedback'
@@ -58,6 +66,13 @@ import type {
 } from '../../modules/content/protocol'
 import { extractBvidFromUrl } from '../../modules/video/collectors'
 import { NET_RELAY_PORT_NAME, setNetRelayConnect } from '../../modules/ai/llm/net-relay'
+
+/** 内容脚本启动计时锚点：模块求值即取，覆盖面板挂载/设置读回/站点循环首拍的全过程。 */
+const CONTENT_SCRIPT_STARTED_AT = performance.now()
+/** 启动期「有未完成工作」的紧凑节拍窗口：面板落位/章节采集完成后自动退回 8s 兜底。 */
+const SETTLE_WINDOW_MS = 20_000
+/** 空闲诊断节拍：周期性打印唤醒计数，便于真机前后对比空闲功耗。 */
+const WAKE_DIAGNOSTIC_INTERVAL_MS = 60_000
 
 /**
  * 打开扩展设置页：内容脚本上下文没有 runtime.openOptionsPage（仅扩展页/后台可用），
@@ -267,19 +282,22 @@ export default defineContentScript({
     // 官方看点零 token（player 接口）；AI 时间线只在用户手动点总结后出现，并按 bvid:cid
     // 缓存——总结花过 token，时间线不能随刷新蒸发。
     //
-    // #18 收敛：广告/章节两套 MarksBoxTracker 合并为一套，且只在「原生注入不可用」的
+    // ADR-0025 实现：广告/章节两套 MarksBoxTracker 合并为一套，且只在「原生注入不可用」的
     // 回退形态下启动轮询；原生标记正常时标记长在进度条里，不需要任何几何轮询。
+    /** 回退标记是否相关：原生注入不可用且确实有标记数据（两处共用同一谓词）。 */
+    function fallbackMarksRelevant(): boolean {
+      return !ui.nativeMarksActive && (ui.marks.length > 0 || ui.chapterMarks.length > 0)
+    }
+
     const fallbackMarksBox = new MarksBoxTracker({
       timers,
       player: playerAdapter,
       getVideo: findVideo,
-      isRelevant: () =>
-        !ui.nativeMarksActive && (ui.marks.length > 0 || ui.chapterMarks.length > 0),
+      isRelevant: fallbackMarksRelevant,
     })
 
     function syncFallbackMarksBox(): void {
-      const relevant = !ui.nativeMarksActive && (ui.marks.length > 0 || ui.chapterMarks.length > 0)
-      if (!relevant) {
+      if (!fallbackMarksRelevant()) {
         fallbackMarksBox.stop()
         return
       }
@@ -292,9 +310,18 @@ export default defineContentScript({
       syncOverlayGeometry({ player: playerAdapter, getVideo: findVideo })
     }
 
+    // 滚动/缩放时浮层几何必须跟上：事件驱动 + rAF 节流（只在浮层可见时测量）。
+    const overlayGeometry = new OverlayGeometryTracker({
+      player: playerAdapter,
+      getVideo: findVideo,
+      requestFrame: (callback) => window.requestAnimationFrame(callback),
+      cancelFrame: (id) => window.cancelAnimationFrame(id),
+    })
+
     // ---------- 标记原生一体化：注入 B 站进度条本体 ----------
-    // 广告底段与章节刻度长在原生条里（pointer-events:none，点击/拖拽/悬停预览全归原生），
-    // 悬停提示仍由 Shadow 浮层渲染、注入层驱动。注入失败（B 站改版）自动回退旧几何镜像形态。
+    // 广告底段与章节刻度长在原生条里（视觉层 pointer-events:none；命中区 ±6px 承接点击并
+    // stopPropagation，拖拽/悬停预览仍归原生条），悬停提示仍由 Shadow 浮层渲染、注入层驱动。
+    // 注入失败（B 站改版）自动回退旧几何镜像形态。
     const nativeMarks = new NativeMarksInjector({
       timers,
       player: playerAdapter,
@@ -322,7 +349,7 @@ export default defineContentScript({
       },
       isDocumentHidden: () => window.document.hidden,
     })
-    // 数据/亮暗变化即时重渲染（deep：mark.done 原位翻转也要跟上）；心跳兜底重注入。
+    // 数据/亮暗变化即时重渲染（deep：mark.done 原位翻转也要跟上）；兜底由注入层定时同步承担。
     watch(
       () => [ui.marks, ui.chapterMarks, ui.dark],
       () => {
@@ -613,13 +640,11 @@ export default defineContentScript({
       }
     })
 
-    // ---------- 站点循环：事件驱动 + 低频兜底（#18 替代 1.5s 全量轮询） ----------
+    // ---------- 站点循环：事件驱动 + 低频兜底（替代 1.5s 全量轮询） ----------
     // 唤醒来源：媒体事件（loadedmetadata/durationchange/play/pause）、全屏/可见性变化、
     // 主世界广播的 SPA 路由事件（intercept.content.ts patch history）；8s 兜底只做保险。
     // 面板落位/章节采集未完成的启动期用 1.5s 紧凑节拍，完成后自动退回 8s。
-    const SITE_LOOP_STARTED_AT = Date.now()
-    let settleDeadline = Date.now() + 20_000
-    let firstWakeAt = 0
+    let settleDeadline = Date.now() + SETTLE_WINDOW_MS
 
     function sitePending(): boolean {
       if (Date.now() > settleDeadline) return false
@@ -639,9 +664,8 @@ export default defineContentScript({
 
     function siteWake(reason: SiteWakeReason): void {
       if (reason === 'route' || reason === 'loadedmetadata' || reason === 'durationchange') {
-        settleDeadline = Date.now() + 20_000
+        settleDeadline = Date.now() + SETTLE_WINDOW_MS
       }
-      if (firstWakeAt === 0) firstWakeAt = Date.now()
       controller.retryIfNeeded()
       controller.checkNavigation()
       controller.requestRemesh()
@@ -649,7 +673,7 @@ export default defineContentScript({
       void syncPanelSession()
       void syncChapters()
       placement.tick()
-      nativeMarks.wake(reason)
+      nativeMarks.wake()
       nativeMarks.syncHoverVisibility()
       if (reason === 'pause') fallbackMarksBox.stop()
       else syncFallbackMarksBox()
@@ -713,6 +737,7 @@ export default defineContentScript({
       documentObserver.disconnect()
       fallbackMarksBox.stop()
       nativeMarks.dispose()
+      overlayGeometry.stop()
       placement.dispose()
     })
 
@@ -727,6 +752,7 @@ export default defineContentScript({
     }
     panel.ready = true
     syncOverlay()
+    overlayGeometry.start()
     void syncPanelSession()
     void syncChapters()
 
@@ -734,12 +760,13 @@ export default defineContentScript({
     nativeMarks.start()
     syncFallbackMarksBox()
     siteLoop.start()
-    // 诊断输出（#18）：启动耗时与唤醒计数，便于真机前后对比空闲功耗。
-    console.info(
-      `[bili-helper] 站点循环启动：${Date.now() - SITE_LOOP_STARTED_AT}ms（事件驱动 + 8s 兜底）`,
-    )
-    window.setTimeout(() => {
-      console.info(`[bili-helper] 站点循环 60s 唤醒计数：${JSON.stringify(siteLoop.stats())}`)
-    }, 60_000)
+    // 启动与空闲诊断输出：启动耗时为「模块加载 → 站点循环首拍」的全过程；
+    // 唤醒计数周期打印（60s），真机上线前后对比空闲功耗、确认没有高频轮询残留。
+    console.info(formatStartupDiagnostic(performance.now() - CONTENT_SCRIPT_STARTED_AT))
+    const wakeDiagnosticTimer = window.setInterval(() => {
+      if (!siteLoop.active) return
+      console.info(formatWakeDiagnostic(siteLoop.stats()))
+    }, WAKE_DIAGNOSTIC_INTERVAL_MS)
+    ctx.onInvalidated(() => window.clearInterval(wakeDiagnosticTimer))
   },
 })

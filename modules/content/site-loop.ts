@@ -1,4 +1,4 @@
-// 站点循环（内容脚本收敛 #18）：把原来 1.5s 全量周期检查改成「事件驱动 + 低频兜底」。
+// 站点循环：把原来 1.5s 全量周期检查改成「事件驱动 + 低频兜底」。
 // 唤醒来源：媒体事件（loadedmetadata/durationchange/play/pause）、全屏/可见性变化、
 // 主世界广播的 SPA 路由事件（modules/shared/route-events）；兜底 8s 只负责观察器/
 // 事件都漏掉的极端情况（B 站改版、节点被静默替换）。
@@ -12,7 +12,7 @@ import { subscribeRouteEvents } from '../shared/route-events'
 
 /** 有未完成工作时的紧凑节拍：面板落位/章节采集等启动期工作。 */
 export const SITE_SETTLE_MS = 1_500
-/** 空闲兜底节拍：事件都漏掉时的最后保险（#18 要求 5–10s，取 8s）。 */
+/** 空闲兜底节拍：事件都漏掉时的最后保险（要求 5–10s，取 8s）。 */
 export const SITE_FALLBACK_MS = 8_000
 
 export type SiteWakeReason =
@@ -43,6 +43,17 @@ export interface SiteLoopStats {
   byReason: Record<SiteWakeReason, number>
   /** 当前是否处于停表状态（页面隐藏/视频暂停）。 */
   paused: boolean
+}
+
+/** 启动诊断文案（纯函数，便于单测锁定口径）：从内容脚本加载到初始化完成的总耗时。 */
+export function formatStartupDiagnostic(elapsedMs: number): string {
+  const elapsed = Math.max(0, Math.round(elapsedMs))
+  return `[bili-helper] 内容脚本启动耗时：${elapsed}ms（模块加载 → 站点循环首拍，事件驱动 + 8s 兜底）`
+}
+
+/** 周期唤醒诊断文案（纯函数，便于单测锁定口径）：60s 打印一次，真机前后对比空闲功耗。 */
+export function formatWakeDiagnostic(stats: SiteLoopStats): string {
+  return `[bili-helper] 站点循环唤醒计数（近 60s 累计）：${JSON.stringify(stats)}`
 }
 
 /** 会即时唤醒的 DOM 事件（media 事件不冒泡，用 capture 在 document 上接住）。 */
