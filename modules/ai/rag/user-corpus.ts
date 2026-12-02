@@ -1,5 +1,5 @@
 // 用户层广告语料：漏检广告的补录入口（设置页「广告词库」）。
-// 与构建期内置词库分层——corpus/*.md 打包后只读、随版本发布；用户层存 chrome.storage.local，
+// 与构建期内置词库分层——corpus/*.md 打包后只读、随版本发布；用户层存 browser.storage.local，
 // 可写、即时生效。两层合并后同时喂给词表精确匹配与向量召回，并进入语料哈希：
 // 用户加一个词 → 哈希变 → 语料向量缓存自动全量重算，不需要任何额外的失效逻辑。
 //
@@ -8,6 +8,7 @@
 
 import type { CorpusSignal } from './corpus'
 import { AD_SIGNAL_CORPUS, corpusFileMeta } from './corpus'
+import { browser } from '../../shared/browser'
 
 export const USER_CORPUS_KEY = 'biliHelperUserCorpus'
 /** 用户层词条上限：防止无限增长拖慢每次检索的词表遍历与向量重算。 */
@@ -106,7 +107,7 @@ export async function readUserCorpus(): Promise<UserCorpusEntry[]> {
 
 /** 裸读：失败照抛，供读改写链使用。 */
 async function readRaw(): Promise<{ raw: unknown }> {
-  const result = await chrome.storage.local.get(USER_CORPUS_KEY)
+  const result = await browser.storage.local.get(USER_CORPUS_KEY)
   return { raw: result[USER_CORPUS_KEY] }
 }
 
@@ -162,7 +163,7 @@ async function mutate<T>(
     const entries = normalizeUserEntries((await withStorageTimeout(readRaw())).raw)
     const outcome = await fn(entries)
     if (outcome.persist !== null) {
-      await withStorageTimeout(chrome.storage.local.set({ [USER_CORPUS_KEY]: outcome.persist }))
+      await withStorageTimeout(browser.storage.local.set({ [USER_CORPUS_KEY]: outcome.persist }))
     }
     return outcome.value
   })

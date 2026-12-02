@@ -197,3 +197,15 @@ describe('导入', () => {
     expect((await readAiSettings()).apiKey).toBe('sk-secret-chat')
   })
 })
+describe('与设置页共用 AI 配置串行写链', () => {
+  it('备份导入与另一次设置保存并发，导入字段与开关都保留', async () => {
+    await seedSettings()
+    await Promise.all([
+      applyBackup({ ai: { model: 'imported-model' } }),
+      writeAiSettings({ apiUrl: 'https://written.example/v1' }),
+    ])
+    const settings = await readAiSettings()
+    expect(settings.model).toBe('imported-model')
+    expect(settings.apiUrl).toBe('https://written.example/v1')
+  })
+})

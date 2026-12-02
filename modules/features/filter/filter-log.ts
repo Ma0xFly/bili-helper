@@ -6,6 +6,7 @@
 // 写入带 300ms 合批：滚动加载一批过滤几十条时不逐条读改写 storage。
 
 import type { FilterLogEventPayload } from '../intercept/protocol'
+import { browser } from '../../shared/browser'
 
 export const FILTER_LOG_STORAGE_KEY = 'biliHelperFilterLog'
 /** 明细条数上限（环形：最新的在前，超限截尾）。 */
@@ -41,7 +42,7 @@ export function normalizeFilterLogEntry(raw: unknown): FilterLogEntry | null {
 }
 
 export async function readFilterLog(): Promise<FilterLogEntry[]> {
-  const result = (await chrome.storage.local.get(FILTER_LOG_STORAGE_KEY)) as Record<string, unknown>
+  const result = (await browser.storage.local.get(FILTER_LOG_STORAGE_KEY)) as Record<string, unknown>
   const raw = result[FILTER_LOG_STORAGE_KEY]
   if (!Array.isArray(raw)) return []
   const out: FilterLogEntry[] = []
@@ -53,7 +54,7 @@ export async function readFilterLog(): Promise<FilterLogEntry[]> {
 }
 
 async function writeEntries(entries: FilterLogEntry[]): Promise<void> {
-  const result = (await chrome.storage.local.get(FILTER_LOG_STORAGE_KEY)) as Record<string, unknown>
+  const result = (await browser.storage.local.get(FILTER_LOG_STORAGE_KEY)) as Record<string, unknown>
   const raw = result[FILTER_LOG_STORAGE_KEY]
   const existing = Array.isArray(raw) ? raw.map(normalizeFilterLogEntry).filter((e) => e !== null) : []
   const merged = [...entries, ...existing]
@@ -66,7 +67,7 @@ async function writeEntries(entries: FilterLogEntry[]): Promise<void> {
     seen.add(key)
     deduped.push(entry)
   }
-  await chrome.storage.local.set({
+  await browser.storage.local.set({
     [FILTER_LOG_STORAGE_KEY]: deduped.slice(0, FILTER_LOG_LIMIT),
   })
 }
@@ -120,5 +121,5 @@ export function resetFilterLogBuffer(): void {
 
 export async function clearFilterLog(): Promise<void> {
   resetFilterLogBuffer()
-  await chrome.storage.local.remove(FILTER_LOG_STORAGE_KEY)
+  await browser.storage.local.remove(FILTER_LOG_STORAGE_KEY)
 }

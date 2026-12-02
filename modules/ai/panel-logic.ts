@@ -5,6 +5,7 @@
 import { buildChatMessages, formatTimecode } from './prompts'
 import type { AdSegment, AiContext, ChatMessage, SummaryPoint, SummarySegment } from './port'
 import type { AiErrorInfo } from '../shared/error'
+import type { AiMode } from '../settings'
 
 // ---------- 分段时间线 × 广告区间合并 ----------
 
@@ -166,6 +167,27 @@ export interface PanelErrorCopy {
   withSettingsLink: boolean
 }
 
+/** 失败时的运行上下文：auto 模式要知道「流是否已开始」，才能给出与 ADR-0003 一致的去向提示。 */
+export interface PanelErrorContext {
+  /** 当前运行模式；local/server 不追加 auto 口径。 */
+  mode: AiMode
+  /** 本次失败的流是否已输出过事件（start/message）。非流式能力（总结/检测）恒为 false。 */
+  streamStarted?: boolean
+}
+
+/**
+ * auto 模式失败口径（ADR-0003）：流开始前失败会自动回退本地，所以看到错误卡说明
+ * 本地也失败了；流已开始后的失败是终态，不会自动重试或换源。这两句必须能和设置页
+ * 说明、后端分派注释对上，别让用户以为流中断也会换源。
+ */
+function withAutoContext(copy: PanelErrorCopy, context?: PanelErrorContext): PanelErrorCopy {
+  if (context?.mode !== 'auto') return copy
+  const prefix = context.streamStarted
+    ? '流已开始输出，中途失败不会自动重试或换源（auto 只在流开始前回退）'
+    : '服务器失败后已自动回退到浏览器直连，但直连也失败了'
+  return { ...copy, hint: `${prefix}；${copy.hint}` }
+}
+
 /** 面板文案映射表。 */
 const ERROR_COPY: Record<AiErrorInfo['kind'], Omit<PanelErrorCopy, 'withSettingsLink'>> = {
   network: {
@@ -190,24 +212,31 @@ const ERROR_COPY: Record<AiErrorInfo['kind'], Omit<PanelErrorCopy, 'withSettings
   },
 }
 
-/** AiError kind → 用户文案映射（文案基调 = 轻盈俏皮但给明确去向）。 */
-export function panelErrorCopy(info: AiErrorInfo): PanelErrorCopy {
+/**
+ * AiError kind → 用户文案映射（文案基调 = 轻盈俏皮但给明确去向）。
+ * 传 context 时叠加运行模式口径：auto 的两类失败要能区分（流开始前已回退 / 流已开始是终态）。
+ */
+export function panelErrorCopy(info: AiErrorInfo, context?: PanelErrorContext): PanelErrorCopy {
   const base = ERROR_COPY[info.kind]
+  let copy: PanelErrorCopy
   if (info.kind === 'http') {
     // 有状态码报状态码；没有（HTTP 200 + 业务错误体，如国内网关的 {code,message}）用 base 文案。
-    if (typeof info.status !== 'number') return { ...base, withSettingsLink: true }
-    return {
-      title: `端点返回了 ${info.status}，去设置里看看？`,
-      hint: info.status >= 500 ? '5xx 建议稍后重试' : base.hint,
-      withSettingsLink: true,
-    }
-  }
-  if (info.kind === 'parse' && info.message.trim() !== '') {
+    copy =
+      typeof info.status !== 'number'
+        ? { ...base, withSettingsLink: true }
+        : {
+            title: `端点返回了 ${info.status}，去设置里看看？`,
+            hint: info.status >= 500 ? '5xx 建议稍后重试' : base.hint,
+            withSettingsLink: true,
+          }
+  } else if (info.kind === 'parse' && info.message.trim() !== '') {
     // 解析失败的具体原因（推理模型只回思考过程 / 上游错误体…）就是最有用的那句：
     // 直接放进面板提示，别让用户只能去翻诊断控制台。
-    return { ...base, hint: info.message, withSettingsLink: true }
+    copy = { ...base, hint: info.message, withSettingsLink: true }
+  } else {
+    copy = { ...base, withSettingsLink: true }
   }
-  return { ...base, withSettingsLink: true }
+  return withAutoContext(copy, context)
 }
 
 /** 生成完成相对时间：「总结完成于 X 秒前」的秒数（向下取整、负值归零）。 */

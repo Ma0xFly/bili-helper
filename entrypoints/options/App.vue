@@ -3,9 +3,11 @@
 // 向量端点折叠进「高级」（默认继承对话端点，绝大多数用户不需要展开）。
 // 连通性测试内联在对应端点卡片里（测试按钮贴着字段，就地出结果），不设独立体检区。
 // 运行模式不暴露 local/server/auto 术语：开关关=local，开关开=server，回退勾上=auto。
+// auto 的真实行为（ADR-0003）：只在回答开始输出前失败时回退本地；回答一旦开始输出，
+// 中途失败是终态，不重试也不换源——界面说明、面板错误提示与 backend/resolve.ts 注释三处同口径。
 // 端点读写只经 modules/settings 助手。其余分组（服务器独立页签/过滤/净化/布局/增强）仍为占位。
 
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef } from 'vue'
 import { testChatEndpoint, testEmbeddingEndpoint } from '../../modules/ai/endpoint-test'
 import type { EndpointTestResult } from '../../modules/ai/endpoint-test'
 import { listModels } from '../../modules/ai/llm/client'
@@ -51,6 +53,19 @@ import {
 } from '../../modules/settings/backup'
 import { FEATURE_GROUPS } from '../../modules/features/config'
 import type { FeatureGroupId } from '../../modules/features/config'
+import {
+  CORPUS_LOOKUP_WINDOW_SECONDS,
+  lookupCorpusCandidates,
+} from '../../modules/ai/corpus-lookup'
+import type { CorpusLookupSourceTexts } from '../../modules/ai/corpus-lookup'
+import { suggestCorpusCandidates } from '../../modules/ai/corpus-suggest'
+import { formatPanelTimestamp } from '../../modules/ai/panel-logic'
+import {
+  clearAdFeedbackStats,
+  emptyAdFeedbackStats,
+  readAdFeedbackStats,
+} from '../../modules/content/feedback-stats'
+import type { AdFeedbackStats } from '../../modules/content/feedback-stats'
 import FeaturesSection from './FeaturesSection.vue'
 import ModelCombo from './ModelCombo.vue'
 
@@ -190,7 +205,7 @@ const endpointReady = computed(() => form.apiUrl.trim() !== '' && form.model.tri
 /** 运行模式的用户语言（界面不暴露 local/server/auto 术语）。 */
 const modeLabel = computed(() => {
   if (form.mode === 'local') return '浏览器直连'
-  return form.mode === 'auto' ? '服务器转发 · 失败回退' : '服务器转发'
+  return form.mode === 'auto' ? '服务器转发 · 开始前失败回退' : '服务器转发'
 })
 
 const settingHint = ref<Feedback | null>(null)
@@ -784,6 +799,159 @@ async function addCorpusBatch(): Promise<void> {
   }
 }
 
+// ---------- 按 BV 号 + 时间点提取候选词 ----------
+// 手动补录的辅助入口：没记住词、只想起来「某个视频某分钟在恰饭」时，
+// 抓该时间点前后 30 秒的字幕/弹幕切候选词；勾选确认才写用户层，取消/失败词库不变。
+// 采集与候选口径全部复用面板漏检补录的既有模块（modules/ai/corpus-lookup）。
+const lookupOpen = ref(false)
+const lookupBvid = ref('')
+const lookupTime = ref('')
+const lookupBusy = ref(false)
+const lookupModelBusy = ref(false)
+const lookupCandidates = ref<string[]>([])
+const lookupSelected = ref<string[]>([])
+const lookupHint = ref<Feedback | null>(null)
+/** 最近一次成功提取的窗口上下文；模型兜底与「逐条勾选入库」都复用它。 */
+const lookupContext = shallowRef<{
+  bvid: string
+  title: string
+  start: number
+  end: number
+  sourceTexts: CorpusLookupSourceTexts
+} | null>(null)
+
+const lookupHasSourceTexts = computed(() => {
+  const context = lookupContext.value
+  return (
+    context !== null &&
+    (context.sourceTexts.subtitles.length > 0 || context.sourceTexts.danmaku.length > 0)
+  )
+})
+
+function resetLookupTool(): void {
+  lookupCandidates.value = []
+  lookupSelected.value = []
+  lookupHint.value = null
+  lookupContext.value = null
+  lookupModelBusy.value = false
+}
+
+function toggleLookupTool(): void {
+  lookupOpen.value = !lookupOpen.value
+  if (!lookupOpen.value) resetLookupTool()
+}
+
+function toggleLookupCandidate(text: string): void {
+  const index = lookupSelected.value.indexOf(text)
+  if (index >= 0) lookupSelected.value = lookupSelected.value.filter((item) => item !== text)
+  else lookupSelected.value = [...lookupSelected.value, text]
+}
+
+async function runLookup(): Promise<void> {
+  if (lookupBusy.value) return
+  lookupBusy.value = true
+  lookupHint.value = null
+  lookupCandidates.value = []
+  lookupSelected.value = []
+  lookupContext.value = null
+  try {
+    const result = await lookupCorpusCandidates({
+      bvid: lookupBvid.value,
+      timePoint: lookupTime.value,
+    })
+    if (!result.ok) {
+      lookupHint.value = { kind: 'fail', text: result.reason }
+      return
+    }
+    lookupContext.value = {
+      bvid: result.bvid,
+      title: result.title,
+      start: result.start,
+      end: result.end,
+      sourceTexts: result.sourceTexts,
+    }
+    lookupCandidates.value = result.candidates
+    lookupHint.value =
+      result.candidates.length > 0
+        ? {
+            kind: 'ok',
+            text: `窗口 ${formatPanelTimestamp(result.start)}–${formatPanelTimestamp(result.end)} 提取到 ${result.candidates.length} 个候选词，逐条勾选后才入库`,
+          }
+        : {
+            kind: 'warn',
+            text: `窗口 ${formatPanelTimestamp(result.start)}–${formatPanelTimestamp(result.end)} 里有字幕/弹幕，但词表口径没有提取到候选词；可点「用模型提取」再试一次（一次模型调用），或换个时间点。`,
+          }
+  } finally {
+    lookupBusy.value = false
+  }
+}
+
+/** 词表提不出候选时才调模型：一次显式点击 = 一次 token 花费，失败不影响词库。 */
+async function runModelLookup(): Promise<void> {
+  if (lookupModelBusy.value || lookupContext.value === null) return
+  lookupModelBusy.value = true
+  lookupHint.value = null
+  const context = lookupContext.value
+  if (context === null) return
+  try {
+    const result = await suggestCorpusCandidates({
+      bvid: context.bvid,
+      title: context.title,
+      start: context.start,
+      end: context.end,
+      subtitles: context.sourceTexts.subtitles,
+      danmaku: context.sourceTexts.danmaku,
+    })
+    if (!result.ok) {
+      lookupHint.value = { kind: 'fail', text: result.reason }
+      return
+    }
+    lookupCandidates.value = result.candidates
+    lookupSelected.value = []
+    lookupHint.value = {
+      kind: 'ok',
+      text: `模型给出 ${result.candidates.length} 个候选词，逐条勾选后才入库`,
+    }
+  } finally {
+    lookupModelBusy.value = false
+  }
+}
+
+/** 只有勾选过的候选词才写入用户层：确认动作是「逐条」的，不做全量一键入库。 */
+async function confirmLookupEntries(): Promise<void> {
+  const context = lookupContext.value
+  if (lookupBusy.value || context === null || lookupSelected.value.length === 0) return
+  lookupBusy.value = true
+  lookupHint.value = null
+  const selected = [...lookupSelected.value]
+  try {
+    const result = await addUserCorpusEntries({
+      texts: selected,
+      category: corpusCategory.value,
+      note: `BV 号补录 ${context.bvid} ${formatPanelTimestamp(context.start)}–${formatPanelTimestamp(context.end)}`,
+    })
+    if (!result.ok) {
+      // 逐条原因必须透出（如词库已满/超长/内置重复），否则「确认后没反应」最伤信任。
+      const skipped = result.skipped[0]
+      lookupHint.value = {
+        kind: 'fail',
+        text: `${result.reason ?? '补录失败'}${skipped === undefined ? '' : `（${skipped.text}：${skipped.reason}）`}`,
+      }
+      return
+    }
+    // 回读真实存储态，而不是用返回值渲染列表。
+    await loadUserCorpus()
+    corpusPatch.value = ''
+    lookupCandidates.value = lookupCandidates.value.filter((text) => !selected.includes(text))
+    lookupSelected.value = []
+    const skippedNote =
+      result.skipped.length > 0 ? `，跳过 ${result.skipped.length} 条（${result.skipped[0]?.reason ?? ''}）` : ''
+    lookupHint.value = { kind: 'ok', text: `已补录 ${result.added} 条${skippedNote}` }
+  } finally {
+    lookupBusy.value = false
+  }
+}
+
 async function removeCorpusEntry(text: string): Promise<void> {
   corpusHint.value = null
   try {
@@ -904,8 +1072,45 @@ function onBackupFile(event: Event): void {
   input.value = ''
 }
 
+// ---------- 误判纠错只读统计 ----------
+// 只读投影本机 ad-feedback 存储：不改检测写入侧、不新增 storage key（因此天然不进配置备份）。
+// 清空只删反馈键；失败必须红字提示，不能假装已清空。
+const feedbackStats = ref<AdFeedbackStats>(emptyAdFeedbackStats())
+const feedbackHint = ref<Feedback | null>(null)
+const feedbackClearBusy = ref(false)
+
+async function loadFeedbackStats(): Promise<void> {
+  feedbackStats.value = await readAdFeedbackStats()
+}
+
+function feedbackKindLabel(item: AdFeedbackStats['recent'][number]): string {
+  return item.kind === 'notAds' ? '不是广告' : '漏检补标'
+}
+
+function feedbackTimeText(updatedAt: number): string {
+  const date = new Date(updatedAt)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+async function onClearFeedbackStats(): Promise<void> {
+  if (feedbackClearBusy.value) return
+  feedbackClearBusy.value = true
+  feedbackHint.value = null
+  try {
+    await clearAdFeedbackStats()
+    await loadFeedbackStats()
+    feedbackHint.value = { kind: 'ok', text: '已清空本机纠错记录' }
+  } catch {
+    feedbackHint.value = { kind: 'fail', text: '清空失败，请重试' }
+  } finally {
+    feedbackClearBusy.value = false
+  }
+}
+
 onMounted(loadUserCorpus)
 onMounted(loadFailures)
+onMounted(loadFeedbackStats)
 </script>
 
 <template>
@@ -970,7 +1175,7 @@ onMounted(loadFailures)
               总结 / 提问必须有对话端点；只配向量端点时去广告自动走「极速匹配」（纯检索定界，精度略低、零对话开销）。
             </p>
             <p v-if="!localEndpointsInUse" class="card-note">
-              当前全部请求走服务器转发，这里的端点不会被使用；开启「失败时回退」或关掉服务器开关即恢复直连。
+              当前全部请求走服务器转发，这里的端点不会被使用；开启「服务器失败时回退」或关掉服务器开关即恢复直连。
             </p>
             <div class="profile-draft">
               <div v-if="!creatingProfile" class="profile-draft-row">
@@ -1121,7 +1326,8 @@ onMounted(loadFailures)
                   <span class="switch-name">服务器失败时回退浏览器直连</span>
                   <span class="field-hint">
                     服务器不可用时自动改用上方端点继续工作（需要上方端点也配好）。
-                    回退只发生在请求还没出结果时——已经开始输出的回答不会中途换源。
+                    只在回答开始输出前回退：服务器连不上、鉴权或 HTTP 失败时会自动切到上方端点；
+                    回答一旦开始输出，中途失败就是终态——不会自动重试，也不会换源。
                   </span>
                 </span>
                 <span class="switch">
@@ -1511,7 +1717,7 @@ onMounted(loadFailures)
                 遇到没识别出来的广告，把它的关键词补在这里：保存即生效，下次识别自动重算语料向量。
               </template>
               <template v-else>
-                当前识别在服务器上做，补录的词条只在浏览器直连时生效（关掉服务器开关，或服务器失败回退时）；
+                当前识别在服务器上做，补录的词条只在浏览器直连时生效（关掉服务器开关，或服务器在回答开始前失败回退时）；
                 要让服务器也认识它，请用下面的「导出入库 patch」交给服务端词库合入。
               </template>
             </p>
@@ -1566,6 +1772,91 @@ onMounted(loadFailures)
               >
                 {{ corpusBatchBusy ? '入库中…' : '全部入库（用上方品类与备注）' }}
               </button>
+            </div>
+
+            <!-- 按 BV 号 + 时间点提取候选词：与面板漏检补录同源口径，勾选确认才入库。 -->
+            <div class="corpus-lookup">
+              <div class="corpus-actions">
+                <button
+                  type="button"
+                  class="ghost"
+                  :aria-expanded="lookupOpen ? 'true' : 'false'"
+                  @click="toggleLookupTool"
+                >
+                  {{ lookupOpen ? '收起按 BV 号补录' : '按 BV 号 + 时间点提取候选词' }}
+                </button>
+              </div>
+              <div v-show="lookupOpen" class="corpus-lookup-body">
+                <p class="field-hint">
+                  粘贴视频 BV 号与广告出现的大致时间点，从该窗口（±{{ CORPUS_LOOKUP_WINDOW_SECONDS }} 秒）的字幕/弹幕里提取候选词；
+                  勾选并确认后才写入用户层词库，直接收起不会改动任何词条。
+                </p>
+                <div class="corpus-add">
+                  <input
+                    v-model.trim="lookupBvid"
+                    class="grow"
+                    placeholder="BV 号，如 BV1xx411c7mD"
+                    aria-label="补录视频 BV 号"
+                    @keydown.enter.prevent="runLookup"
+                  />
+                  <input
+                    v-model.trim="lookupTime"
+                    class="lookup-time"
+                    placeholder="时间点，如 03:20"
+                    aria-label="补录时间点"
+                    @keydown.enter.prevent="runLookup"
+                  />
+                  <button type="button" class="ghost" :disabled="lookupBusy" @click="runLookup">
+                    {{ lookupBusy ? '提取中…' : '提取候选词' }}
+                  </button>
+                </div>
+                <div v-if="lookupHint" class="feedback" :class="lookupHint.kind" aria-live="polite">
+                  <span class="badge" aria-hidden="true">
+                    {{ lookupHint.kind === 'ok' ? '✓' : lookupHint.kind === 'warn' ? '!' : '✕' }}
+                  </span>
+                  <span>{{ lookupHint.text }}</span>
+                </div>
+                <div
+                  v-if="lookupCandidates.length > 0"
+                  class="corpus-chips"
+                  role="group"
+                  aria-label="候选补录词"
+                >
+                  <button
+                    v-for="candidate in lookupCandidates"
+                    :key="candidate"
+                    type="button"
+                    class="corpus-chip"
+                    :class="{ on: lookupSelected.includes(candidate) }"
+                    :aria-pressed="lookupSelected.includes(candidate) ? 'true' : 'false'"
+                    @click="toggleLookupCandidate(candidate)"
+                  >
+                    {{ candidate }}
+                  </button>
+                </div>
+                <div v-if="lookupCandidates.length > 0" class="corpus-actions">
+                  <button
+                    type="button"
+                    class="ghost"
+                    :disabled="lookupBusy || lookupSelected.length === 0"
+                    @click="confirmLookupEntries"
+                  >
+                    {{ lookupBusy ? '入库中…' : `确认入库（${lookupSelected.length}）` }}
+                  </button>
+                </div>
+                <!-- 模型提取只在词表口径提不出候选时给入口（ticket 口径：一次调用、只产候选）。 -->
+                <div v-else-if="lookupHasSourceTexts" class="corpus-actions">
+                  <button
+                    type="button"
+                    class="ghost"
+                    aria-label="用模型提取候选词"
+                    :disabled="lookupModelBusy"
+                    @click="runModelLookup"
+                  >
+                    {{ lookupModelBusy ? '模型提取中…' : '用模型提取候选词（一次调用）' }}
+                  </button>
+                </div>
+              </div>
             </div>
 
             <ul v-if="userEntries.length > 0" class="corpus-list">
@@ -1791,6 +2082,58 @@ onMounted(loadFailures)
                   </div>
                 </template>
               </div>
+            </div>
+          </section>
+
+          <!-- 误判纠错统计：只读投影本机 ad-feedback，清空只删反馈键；不进配置备份。 -->
+          <section class="card feedback-stats-card" aria-labelledby="feedback-stats-title">
+            <h2 id="feedback-stats-title" class="card-title">误判纠错统计（只读）</h2>
+            <p class="card-note">
+              本机「不是广告 / 漏检补标」裁决的聚合视图：只读展示，不上传、不自动调整检测阈值或词库，也不进配置备份。
+              清空只删这些纠错记录，词库与其它设置不受影响。
+            </p>
+            <p class="corpus-stats-summary">
+              不是广告 {{ feedbackStats.notAdsCount }} 段 · 漏检补标
+              {{ feedbackStats.missedAdsCount }} 段 · 涉及 {{ feedbackStats.videoCount }} 个视频
+            </p>
+            <div class="corpus-actions">
+              <button
+                type="button"
+                class="ghost danger"
+                aria-label="清空纠错记录"
+                :disabled="feedbackStats.videoCount === 0 || feedbackClearBusy"
+                @click="onClearFeedbackStats"
+              >
+                {{ feedbackClearBusy ? '清空中…' : '一键清空纠错记录' }}
+              </button>
+            </div>
+            <ul v-if="feedbackStats.recent.length > 0" class="corpus-list feedback-stat-list">
+              <li
+                v-for="(item, index) in feedbackStats.recent"
+                :key="`${item.bvid}-${item.kind}-${item.start}-${index}`"
+                class="corpus-item feedback-stat-item"
+              >
+                <span class="feedback-stat-kind" :class="item.kind">{{ feedbackKindLabel(item) }}</span>
+                <a
+                  class="feedback-stat-link"
+                  :href="`https://www.bilibili.com/video/${item.bvid}`"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {{ item.bvid }}
+                </a>
+                <span class="feedback-stat-range">
+                  {{ formatPanelTimestamp(item.start) }}–{{ formatPanelTimestamp(item.end) }}
+                </span>
+                <span class="feedback-stat-time">{{ feedbackTimeText(item.updatedAt) }}</span>
+              </li>
+            </ul>
+            <p v-else class="field-hint">还没有误判纠错记录。</p>
+            <div v-if="feedbackHint" class="feedback" :class="feedbackHint.kind" aria-live="polite">
+              <span class="badge" aria-hidden="true">
+                {{ feedbackHint.kind === 'ok' ? '✓' : feedbackHint.kind === 'warn' ? '!' : '✕' }}
+              </span>
+              <span>{{ feedbackHint.text }}</span>
             </div>
           </section>
       </section>
@@ -2133,6 +2476,100 @@ select:focus {
 
 .corpus-batch .ghost {
   align-self: flex-start;
+}
+
+/* BV 号 + 时间点提取候选：折叠时只占一行；展开后是迷你表单 + 候选 chip。 */
+.corpus-lookup {
+  margin-top: 4px;
+}
+
+.corpus-lookup-body {
+  max-width: 560px;
+}
+
+.corpus-lookup-body .field-hint {
+  line-height: 1.6;
+}
+
+.lookup-time {
+  width: 120px;
+  flex-shrink: 0;
+}
+
+.corpus-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.corpus-chip {
+  border: 1px solid var(--bh-border-hairline);
+  background: var(--bh-surface-ghost);
+  color: var(--bh-text-secondary);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.corpus-chip:hover {
+  border-color: var(--bh-primary);
+}
+
+.corpus-chip.on {
+  color: var(--bh-primary);
+  border-color: var(--bh-primary);
+  background: var(--bh-purple-soft);
+}
+
+/* 误判纠错统计卡：顶部计数一行，下面是最近记录（kind 徽标 / BV 链接 / 区间 / 时间）。 */
+.corpus-stats-summary {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--bh-text-secondary);
+}
+
+.feedback-stat-list {
+  max-height: 260px;
+}
+
+.feedback-stat-kind {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.feedback-stat-kind.notAds {
+  color: var(--bh-success-deep);
+  background: var(--bh-success-soft);
+}
+
+.feedback-stat-kind.missedAds {
+  color: var(--bh-warn-deep);
+  background: var(--bh-warn-soft);
+}
+
+.feedback-stat-link {
+  color: var(--bh-primary);
+  text-decoration: none;
+}
+
+.feedback-stat-link:hover {
+  text-decoration: underline;
+}
+
+.feedback-stat-range {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: 12px;
+  color: var(--bh-text-secondary);
+}
+
+.feedback-stat-time {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--bh-text-faint);
 }
 
 .corpus-hits {

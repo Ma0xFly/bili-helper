@@ -29,7 +29,7 @@ bili-helper 是浮在 B 站视频页上的一片磨砂玻璃。soft-glass 由三
 
 **组件只写几何**（尺寸、间距、圆角、阴影偏移），颜色一律 `var(--bh-*)`，不在组件里写裸色值。这样颜色与材质只有一个来源，页面与浮层不会慢慢长成两个产品。新增 token 必须亮暗成对，命名即语义。少数注入 B 站轻 DOM 的样式（原生进度条标记、熔断提示、倍速菜单、评论属地标签）拿不到 Shadow root 的 CSS 变量，是这条规则的已知例外。
 
-其中原生进度条标记是例外里最重的一处：颜色来自 TS 常量 `NATIVE_MARK_COLORS`（亮/暗成对），目前与 `overlay.css` 的三组 token 手工同步——`tests/theme-tokens.test.ts` 不覆盖它，`native-marks.test.ts` 里只有字面量快照断言，没有跨文件对账。改标记颜色必须同时改常量与 `overlay.css`。
+其中原生进度条标记是例外里最重的一处：颜色来自 TS 常量 `NATIVE_MARK_COLORS`（亮/暗成对），该常量已纳入自动对账——`tests/theme-tokens.test.ts` 读取真实常量，与 `overlay.css` 的三组 token 逐一比对（广告段 → `--bh-accent-pink`、官方章节 → `--bh-primary`、AI 章节 → `--bh-primary-bright`，亮暗各一套）。改常量或改 `overlay.css` 任一处测试都会红，不存在「手工同步」的口子。
 
 > 历史文档中的全量 hex、字号表、间距表与组件像素表已删除：那些值没有独立权威，读代码与测试即可。
 

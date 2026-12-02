@@ -42,6 +42,8 @@ const messages = ref<ChatRecord[]>([])
 const draft = ref('')
 const partial = ref('')
 const streamError = ref<AiErrorInfo | null>(null)
+/** 失败时流是否已开始输出（决定错误卡提示：auto 只有流开始前才回退，开始后失败是终态）。 */
+const streamFailedAfterStart = ref(false)
 const answering = computed(() => panelActivity.chatAnswering)
 
 // 多轮历史：首条 = 上下文 user 消息（buildChatMessages 同口径），随后为问答轮次。
@@ -57,10 +59,17 @@ let ownsStreaming = false
 let userStopped = false
 /** 流代次：停止/新轮次后失效在途事件，防止旧流的 end/reject 串到新一轮。 */
 let streamGeneration = 0
+/** 本代次是否已收到 start/message（流一旦开始输出，auto 不再回退）。 */
+let streamStarted = false
 
 const sessionReady = computed(() => panel.session !== null)
 const streamErrorCopy = computed(() =>
-  streamError.value ? panelErrorCopy(streamError.value) : null,
+  streamError.value
+    ? panelErrorCopy(streamError.value, {
+        mode: panel.mode,
+        streamStarted: streamFailedAfterStart.value,
+      })
+    : null,
 )
 
 // ---------- 自动滚底：用户上滚暂停，滚回底部恢复 ----------
@@ -97,8 +106,10 @@ function commitAssistant(content: string): void {
 function handleEvent(event: AiChatEvent, generation: number): void {
   if (generation !== streamGeneration) return // 已停止/新轮次：在途事件作废。
   if (event.type === 'start') {
+    streamStarted = true
     partial.value = ''
   } else if (event.type === 'message') {
+    streamStarted = true
     partial.value += event.chunk
     scrollToBottomIfStuck()
   } else {
@@ -107,6 +118,7 @@ function handleEvent(event: AiChatEvent, generation: number): void {
     const content = partial.value
     if (event.error && !userStopped) {
       streamError.value = event.error
+      streamFailedAfterStart.value = streamStarted
     } else if (content.trim() !== '') {
       commitAssistant(content)
     }
@@ -128,6 +140,7 @@ async function send(question: string): Promise<void> {
 
   const generation = ++streamGeneration
   userStopped = false
+  streamStarted = false
 
   messages.value.push({ id: nextId, role: 'user', content: text })
   nextId += 1
@@ -161,6 +174,7 @@ async function send(question: string): Promise<void> {
       activeAbort = null
       if (!userStopped && !controller.signal.aborted) {
         streamError.value = errorInfoFrom(caught)
+        streamFailedAfterStart.value = streamStarted
       }
     }
     userStopped = false

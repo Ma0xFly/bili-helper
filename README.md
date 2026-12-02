@@ -99,10 +99,13 @@ pnpm test         # vitest 单测
 pnpm typecheck    # vue-tsc
 pnpm build        # 生产构建
 pnpm zip          # 打包 zip
+pnpm e2e:smoke    # 打包扩展冒烟（前置 pnpm build，真实浏览器跑 3 条）
 pnpm server:build && pnpm server:start   # 可选的转发服务端
 ```
 
-发版前请过一遍 [真机验收清单](docs/manual-test.md)。
+`pnpm e2e:smoke` 用 agent-browser + Chrome for Testing 加载 `.output/chrome-mv3`，断言视频页内容脚本注入（控制台无本扩展 error）、视频页 AI 面板骨架/总结按钮可见、设置页切开关后从 storage 读回；不依赖登录态、不花 AI token。失败会把截图与 console 写到 `.output/smoke/` 并非 0 退出；页面/网络不可用时明确报「环境不可用」（退出码 2），不会冒充通过。首次使用先装 CLI：`npm i -g agent-browser && agent-browser install`。冒烟依赖 B 站页面，不跑在 CI 里。
+
+push 与 PR 由 [GitHub Actions](.github/workflows/ci.yml) 跑 `pnpm typecheck` / `pnpm test` / `pnpm build`。发版前请过一遍 [真机验收清单](docs/manual-test.md)。
 
 ## 文档
 

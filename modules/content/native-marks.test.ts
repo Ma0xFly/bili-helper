@@ -6,7 +6,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   resolveNativeBar,
   NativeMarksInjector,
-  NATIVE_MARK_COLORS,
   type NativeMarksInjectorDeps,
 } from './native-marks'
 import { ui } from './ui-state'
@@ -644,16 +643,5 @@ describe('悬停提示', () => {
     frames.flushFrame()
     expect(ui.barHover).toEqual(first)
     injector.dispose()
-  })
-})
-
-describe('NATIVE_MARK_COLORS', () => {
-  it('与 overlay.css token 同源（亮暗成对，theme-tokens 测试对账）', () => {
-    expect(NATIVE_MARK_COLORS.adFillLight).toBe('#ff8fb1')
-    expect(NATIVE_MARK_COLORS.adFillDark).toBe('#ffa0bd')
-    expect(NATIVE_MARK_COLORS.tickOfficialLight).toBe('#7c5cfc')
-    expect(NATIVE_MARK_COLORS.tickOfficialDark).toBe('#9c85ff')
-    expect(NATIVE_MARK_COLORS.tickAiLight).toBe('#b47cf5')
-    expect(NATIVE_MARK_COLORS.tickAiDark).toBe('#c29bf8')
   })
 })

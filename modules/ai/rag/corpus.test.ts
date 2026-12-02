@@ -1,5 +1,6 @@
-// 语料体检：md 词库单一事实源的格式/去重/迁移回归校验。
-// 防止改词库时丢词、加脏词、或构建期打包与磁盘源漂移。
+// 语料体检：md 词库单一事实源的格式/去重/迁移回归/泛词审计。
+// 防止改词库时丢词、加脏词、跨文件重复，或构建期打包与磁盘源漂移；
+// 所有失败都带「文件:行号」，审核 patch 时能直接定位。
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -9,8 +10,14 @@ import {
   corpusFileMeta,
   parseCorpusLine,
   parseCorpusSource,
+  parseCorpusSourceLocated,
 } from './corpus'
-import type { CorpusFileMeta } from './corpus'
+import type {
+  CorpusFileMeta,
+  CorpusLineIssue,
+  CorpusOrigin,
+  LocatedCorpusSignal,
+} from './corpus'
 
 /** 迁移回归基准：原 corpus.ts 内嵌的 77 条种子词，一条都不能丢。 */
 const LEGACY_77 = [
@@ -31,20 +38,126 @@ const LEGACY_77 = [
 
 const CORPUS_DIR = join(__dirname, 'corpus')
 
-/** 从磁盘直接解析全部 md 词库（不经过构建期打包），与打包产物交叉核对。 */
-function parseAllFromDisk(): ReturnType<typeof parseCorpusSource> {
-  return readdirSync(CORPUS_DIR)
-    .filter((file) => file.endsWith('.md'))
-    .sort()
-    .flatMap((file) => {
-      const meta = corpusFileMeta(file)
-      return meta ? parseCorpusSource(readFileSync(join(CORPUS_DIR, file), 'utf8'), meta) : []
-    })
+interface DiskCorpusAudit {
+  /** 认可品类的词条（解析成功，保留来源 file:line）。 */
+  located: LocatedCorpusSignal[]
+  /** 既不是注释/空行、又解析不出词条的脏行。 */
+  issues: CorpusLineIssue[]
+  /** 文件名无法识别为品类的 md。 */
+  unknownFiles: string[]
 }
+
+/** 语料体检用：从磁盘逐文件解析，保留来源 file:line 与脏行（不经过构建期打包）。 */
+function auditAllFromDisk(): DiskCorpusAudit {
+  const audit: DiskCorpusAudit = { located: [], issues: [], unknownFiles: [] }
+  for (const file of readdirSync(CORPUS_DIR)
+    .filter((name) => name.endsWith('.md'))
+    .sort()) {
+    const meta = corpusFileMeta(file)
+    if (!meta) {
+      audit.unknownFiles.push(file)
+      continue
+    }
+    const parsed = parseCorpusSourceLocated(
+      readFileSync(join(CORPUS_DIR, file), 'utf8'),
+      meta,
+      file,
+    )
+    audit.located.push(...parsed.signals)
+    audit.issues.push(...parsed.issues)
+  }
+  return audit
+}
+
+/** 去掉体检用的来源定位，得到与运行时同形的词条（用于和打包产物交叉核对）。 */
+function stripOrigin(signals: readonly LocatedCorpusSignal[]): ReturnType<typeof parseCorpusSource> {
+  return signals.map(({ origin: _origin, ...signal }) => signal)
+}
+
+/** CORPUS.md 审核清单第 2 条明确举例的泛义词：非广告语境高频出现，一律不收（收全称/型号）。 */
+const GENERIC_DENYLIST = ['美的', '石头', '理想', '小鹏', '网易', '腾讯']
+
+/** CORPUS.md 审核清单第 3 条：已降权保留的歧义词，不能进泛词 denylist，但权重必须保持 1。 */
+const DOWNWEIGHTED_AMBIGUOUS = ['花火', '联合投稿']
 
 describe('语料体检', () => {
   it('构建期打包产物与磁盘词库一致（打包不漂移）', () => {
-    expect(parseAllFromDisk()).toEqual([...AD_SIGNAL_CORPUS])
+    expect(stripOrigin(auditAllFromDisk().located)).toEqual([...AD_SIGNAL_CORPUS])
+  })
+
+  it('词库文件名都是可识别的品类（未知 .md 直接报文件名）', () => {
+    expect(auditAllFromDisk().unknownFiles).toEqual([])
+  })
+
+  it('逐行格式合法；脏行报出「文件:行号」', () => {
+    const dirty = auditAllFromDisk().issues.map(
+      (issue) => `${issue.origin.file}:${issue.origin.line} ${issue.text}（${issue.reason}）`,
+    )
+    expect(dirty).toEqual([])
+  })
+
+  it('全库跨文件无重复词条；重复时报出两处「文件:行号」', () => {
+    const seen = new Map<string, CorpusOrigin>()
+    const duplicates: string[] = []
+    for (const signal of auditAllFromDisk().located) {
+      const first = seen.get(signal.text)
+      if (first) {
+        duplicates.push(
+          `${signal.text}: ${first.file}:${first.line} 与 ${signal.origin.file}:${signal.origin.line}`,
+        )
+      } else {
+        seen.set(signal.text, signal.origin)
+      }
+    }
+    expect(duplicates).toEqual([])
+  })
+
+  it('明显口语泛词/泛义单字词不得入库（denylist 命中报「文件:行号」）', () => {
+    const hits = auditAllFromDisk()
+      .located.filter((signal) => GENERIC_DENYLIST.includes(signal.text))
+      .map((signal) => `${signal.text}（${signal.origin.file}:${signal.origin.line}）`)
+    expect(hits).toEqual([])
+  })
+
+  it('已降权的歧义词保留为 |1，不按泛词失败', () => {
+    const byText = new Map(auditAllFromDisk().located.map((signal) => [signal.text, signal]))
+    for (const word of DOWNWEIGHTED_AMBIGUOUS) {
+      const signal = byText.get(word)
+      if (signal) {
+        expect(
+          signal.weight,
+          `${word}（${signal.origin.file}:${signal.origin.line}）应保持降权 1`,
+        ).toBe(1)
+      }
+    }
+  })
+
+  it('定位解析：脏行带 file:line 报出，注释/空行跳过，解析规则与运行时共用', () => {
+    const meta: CorpusFileMeta = { category: 't', kind: 'brand', defaultWeight: 1 }
+    const parsed = parseCorpusSourceLocated(
+      '# 注释\n\n词A|3\n词|0\n词|abc\n|3\n词B\n',
+      meta,
+      'corpus-x.md',
+    )
+    expect(parsed.signals).toEqual([
+      {
+        text: '词A',
+        weight: 3,
+        kind: 'brand',
+        category: 't',
+        origin: { file: 'corpus-x.md', line: 3 },
+      },
+      {
+        text: '词B',
+        weight: 1,
+        kind: 'brand',
+        category: 't',
+        origin: { file: 'corpus-x.md', line: 7 },
+      },
+    ])
+    expect(
+      parsed.issues.map((issue) => `${issue.origin.file}:${issue.origin.line} ${issue.text}`),
+    ).toEqual(['corpus-x.md:4 词|0', 'corpus-x.md:5 词|abc', 'corpus-x.md:6 |3'])
   })
 
   it('全部词条非空、权重为正、品类归属合法', () => {
@@ -66,14 +179,6 @@ describe('语料体检', () => {
     expect(parseCorpusLine('|', 1)).toBeNull()
     expect(parseCorpusLine('|3', 1)).toBeNull()
     expect(parseCorpusLine('词|', 1)).toBeNull()
-  })
-
-  it('全库跨文件无重复词条', () => {
-    const seen = new Set<string>()
-    for (const signal of AD_SIGNAL_CORPUS) {
-      expect(seen.has(signal.text), `重复词条: ${signal.text}`).toBe(false)
-      seen.add(signal.text)
-    }
   })
 
   it('迁移回归：原 77 条种子词全部保留', () => {

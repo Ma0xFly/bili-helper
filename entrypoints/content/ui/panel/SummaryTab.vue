@@ -38,7 +38,10 @@ const segments = computed<PanelSegment[]>(() =>
   result.value ? mergeSegmentsWithAds(result.value.segments, ui.ads) : [],
 )
 
-const errorCopy = computed(() => (error.value ? panelErrorCopy(error.value) : null))
+// 非流式能力没有「流已开始」阶段：auto 下看到错误卡 = 服务器失败已回退本地、本地也失败。
+const errorCopy = computed(() =>
+  error.value ? panelErrorCopy(error.value, { mode: panel.mode }) : null,
+)
 
 const cleanedSummary = computed(() => (result.value ? renderMarkdown(result.value.summary) : ''))
 

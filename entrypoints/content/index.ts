@@ -592,6 +592,10 @@ export default defineContentScript({
       if (next && typeof next.adSkipEnabled === 'boolean') {
         controller.syncMasterEnabled(next.adSkipEnabled)
       }
+      if (next && (next.mode === 'local' || next.mode === 'server' || next.mode === 'auto')) {
+        // 面板错误文案读运行模式：auto 的「流开始前已回退 / 流已开始不重试」要靠它区分。
+        panel.mode = next.mode
+      }
       if (next && typeof next.panelEnabled === 'boolean') {
         panel.masterEnabled = next.panelEnabled
         if (panel.masterEnabled) void syncPanelSession()
@@ -716,6 +720,7 @@ export default defineContentScript({
     try {
       const initialSettings = await readAiSettings()
       panel.masterEnabled = initialSettings.panelEnabled
+      panel.mode = initialSettings.mode
       chaptersEnabled = initialSettings.chapterMarksEnabled
     } catch {
       // 读取失败保留默认 true（被动 UI 无惊扰），用户可在设置页切换。

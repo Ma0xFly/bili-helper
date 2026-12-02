@@ -45,6 +45,7 @@ beforeEach(() => {
   panel.ready = true
   panel.session = null
   panel.collectError = false
+  panel.mode = 'local'
   panelActivity.summaryStatus = 'idle'
   panelActivity.summaryDoneAt = null
   panelActivity.chatAnswering = false
@@ -389,6 +390,20 @@ describe('SummaryTab（总结交互）', () => {
 
     expect(wrapper.find('.bh-btn-primary').text()).toBe('重新生成')
   })
+
+  it('auto 模式总结失败：提示服务器失败后已自动回退到本地直连（本地也失败才见错误卡）', async () => {
+    panel.session = makeSession()
+    panel.mode = 'auto'
+    panelActions.summarize = vi.fn(async () => {
+      throw new AiError('network', '服务器连不上')
+    })
+    const wrapper = mount(SummaryTab)
+
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.bh-feedback.error').text()).toContain('已自动回退到浏览器直连')
+  })
 })
 
 describe('ChatTab（提问交互）', () => {
@@ -533,6 +548,36 @@ describe('ChatTab（提问交互）', () => {
     expect(panelActivity.chatAnswering).toBe(false)
     expect(wrapper.find('.bh-feedback.error').exists()).toBe(false)
     expect((wrapper.find('.bh-ask-input').element as HTMLInputElement).disabled).toBe(false)
+  })
+
+  it('auto 模式 + 流已开始后 end.error：提示是终态、不会自动重试', async () => {
+    panel.session = makeSession()
+    panel.mode = 'auto'
+    const { wrapper, state } = mountWithCapturedChat()
+
+    await wrapper.findAll('.bh-chip')[0]!.trigger('click')
+    await flushPromises()
+    const captured = mustCaptured(state)
+    captured.handlers.onEvent({ type: 'start' })
+    captured.handlers.onEvent({ type: 'message', chunk: '部分回答' })
+    captured.handlers.onEvent({ type: 'end', error: { kind: 'network', message: 'x' } })
+    await nextTick()
+
+    expect(wrapper.find('.bh-feedback.error').text()).toContain('不会自动重试')
+  })
+
+  it('auto 模式 + 流开始前失败（reject）：提示已自动回退到本地直连', async () => {
+    panel.session = makeSession()
+    panel.mode = 'auto'
+    panelActions.chat = vi.fn(async () => {
+      throw new AiError('network', '服务器连不上')
+    })
+    const wrapper = mount(ChatTab)
+
+    await wrapper.findAll('.bh-chip')[0]!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.bh-feedback.error').text()).toContain('已自动回退到浏览器直连')
   })
 })
 

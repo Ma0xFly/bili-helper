@@ -9,6 +9,7 @@
     "zip": "wxt zip",
     "test": "vitest run",
     "typecheck": "vue-tsc --noEmit",
+    "e2e:smoke": "pnpm build && node scripts/e2e-smoke.mjs",
     "server:build": "vite build --config server/vite.config.ts",
     "server:start": "node server/dist/server.mjs",
     "prepare": "wxt prepare"
@@ -27,7 +28,7 @@
     "happy-dom": "^20.14.0",
     "jsdom": "^30.0.1",
     "typescript": "^6.0.3",
-    "unocss": "^66.0.0",
+    "unocss": "66.9.2",
     "vite": "^7.3.6",
     "vitest": "^5.0.0",
     "vue-tsc": "^3.3.11",

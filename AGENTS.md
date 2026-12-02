@@ -6,6 +6,7 @@ WXT + Vue 3 的 B 站浏览器扩展：AI 去广告 / 总结 / 提问、视频�
 
 - `pnpm dev` / `pnpm build` / `pnpm zip`（产物在 `.output/chrome-mv3`）
 - `pnpm test`（vitest）/ `pnpm typecheck`（vue-tsc）
+- `pnpm e2e:smoke`（打包扩展真机冒烟：前置 build，需 agent-browser + Chrome for Testing；不进 CI）
 - `pnpm server:build` + `pnpm server:start`（可选的转发服务端）
 
 改完产物后要在扩展管理页重载扩展、再刷新 B 站页面，否则「新内容脚本 + 旧后台」对不上。

@@ -173,3 +173,21 @@ describe('deleteProfile / applyProfile 边界', () => {
     })
   })
 })
+
+describe('与设置页共用 AI 配置串行写链', () => {
+  it('应用方案与另一次设置保存并发，连接字段与功能开关互不覆盖', async () => {
+    await saveProfileFromCurrent(
+      'B 端点',
+      snapshot({ apiUrl: 'https://b.example/v1', model: 'm-b' }),
+    )
+    const profiles = await readAiProfiles()
+    await Promise.all([
+      applyProfile(profiles[0]!.id),
+      writeAiSettings({ adSkipEnabled: true }),
+    ])
+    const settings = await readAiSettings()
+    expect(settings.apiUrl).toBe('https://b.example/v1')
+    expect(settings.model).toBe('m-b')
+    expect(settings.adSkipEnabled).toBe(true)
+  })
+})

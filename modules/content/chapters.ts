@@ -6,6 +6,7 @@
 //   与任一官方章节起点距离小于去重窗、或位于片头（<5s）的 AI 边界丢弃，避免两套标记叠罗汉。
 
 import type { SummarySegment } from '../ai/port'
+import { browser } from '../shared/browser'
 
 export type ChapterSource = 'official' | 'ai'
 
@@ -148,7 +149,7 @@ export async function readChapterCache(
   cid: number | undefined | null,
 ): Promise<ChapterCacheEntry | null> {
   if (cid === undefined || cid === null) return null
-  const result = (await chrome.storage.local.get(CHAPTER_CACHE_STORAGE_KEY)) as Record<
+  const result = (await browser.storage.local.get(CHAPTER_CACHE_STORAGE_KEY)) as Record<
     string,
     unknown
   >
@@ -170,7 +171,7 @@ export async function writeChapterCache(
       segment.label.trim() !== '',
   )
   if (clean.length === 0) return
-  const result = (await chrome.storage.local.get(CHAPTER_CACHE_STORAGE_KEY)) as Record<
+  const result = (await browser.storage.local.get(CHAPTER_CACHE_STORAGE_KEY)) as Record<
     string,
     unknown
   >
@@ -181,5 +182,5 @@ export async function writeChapterCache(
     const byOldest = keys.sort((a, b) => map[a]!.savedAt - map[b]!.savedAt)
     for (const key of byOldest.slice(0, keys.length - CHAPTER_CACHE_LIMIT)) delete map[key]
   }
-  await chrome.storage.local.set({ [CHAPTER_CACHE_STORAGE_KEY]: map })
+  await browser.storage.local.set({ [CHAPTER_CACHE_STORAGE_KEY]: map })
 }

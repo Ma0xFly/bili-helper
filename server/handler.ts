@@ -9,6 +9,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AiSettings } from '../modules/settings'
+import { resolveEmbeddingEndpoint } from '../modules/settings'
 import type { AiCapabilities, AiContext, ChatMessage } from '../modules/ai/port'
 import { createLocalBackend } from '../modules/ai/backend/local'
 import { AiError, errorInfoFrom } from '../modules/shared/error'
@@ -180,10 +181,13 @@ export function createRequestHandler(deps: ServerDeps): RequestHandler {
   /** 进行中的 SSE 响应：停机时逐条收束，客户端不能只看到 socket 被掐断（契约要求 end 必然收尾）。 */
   const activeStreams = new Set<ServerResponse>()
   // 能力层无状态（设置在闭包里），整个进程共用一份即可。
+  // 服务端是多用户共享进程：窗口缓存不能沿用「同一时间只看一个视频」的浏览器清理假设
+  //（那会互相清掉别人的向量、多用户下几乎无法跨视频复用），改按「嵌入模型 + 端点」维度清理。
   const capabilities: AiCapabilities =
     deps.capabilities ??
     createLocalBackend(deps.settings, {
       onVectorFallback: () => deps.onWarn?.('向量端点不可用，本次识别退化为纯词表检索'),
+      windowVectorCacheScope: resolveEmbeddingEndpoint(deps.settings),
     })
 
   function send(res: ServerResponse, status: number, body: string, json = true): void {
