@@ -9,6 +9,7 @@
     "zip": "wxt zip",
     "test": "vitest run",
     "typecheck": "vue-tsc --noEmit",
+    "e2e:smoke": "pnpm build && node scripts/e2e-smoke.mjs",
     "server:build": "vite build --config server/vite.config.ts",
     "server:start": "node server/dist/server.mjs",
     "prepare": "wxt prepare"

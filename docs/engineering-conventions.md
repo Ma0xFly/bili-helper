@@ -44,6 +44,7 @@
 ## 质量门
 
 - 每个改动至少跑：`pnpm test`、`pnpm typecheck`、`pnpm build`。
+- push 与 PR 由 CI（`.github/workflows/ci.yml`）跑同样三条；打包扩展冒烟 `pnpm e2e:smoke` 在真实浏览器加载 `.output/chrome-mv3` 跑 3 条断言，依赖 B 站页面与网络，本地按需跑、不进 CI，失败证据写 `.output/smoke/`。
 - 纯逻辑（选择器、判定、归一化、prompt 装配）必须有单测；真实 DOM 行为（注入、SPA 切换、全屏重挂载）在浏览器里手测。
 - **单测/E2E 全绿 ≠ 可用**：UI 与注入相关改动要在真实登录环境看截图、走一遍 README 的验收清单。
 

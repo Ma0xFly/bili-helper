@@ -1,0 +1,53 @@
+# 发布门禁（#16）：push 到 main / release/** 与所有 PR 都跑类型检查、单测与生产构建。
+# 冒烟（pnpm e2e:smoke）依赖真实浏览器与 B 站页面，不进默认 CI，按需本地跑（见 README 开发一节）。
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+  workflow_dispatch:
+
+# 只读仓库即可；同一分支的新推送取消上一轮，避免排队占 runner（单次目标 <3 分钟）。
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: typecheck · test · build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 先装 pnpm 再 setup-node：setup-node 的 `cache: pnpm` 要执行 pnpm store path 才能定位缓存目录。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # CI 不更新 lockfile；本地新增依赖后必须把 pnpm-lock.yaml 一起提交。
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
