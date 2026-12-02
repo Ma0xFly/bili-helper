@@ -1,6 +1,6 @@
 # bili-helper · B站智能助手
 
-WXT + Vue 3 的 B 站浏览器扩展：AI 去广告 / 总结 / 提问、视频过滤、播放器增强。产品功能与架构说明在 [README.md](README.md)。
+WXT + Vue 3 的 B 站浏览器扩展：AI 去广告 / 总结 / 提问、视频过滤、播放器增强。产品功能概览在 [README.md](README.md)；使用与配置、真机验收在 [docs/usage.md](docs/usage.md)、[docs/manual-test.md](docs/manual-test.md)。
 
 常用命令：
 
