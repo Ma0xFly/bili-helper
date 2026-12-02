@@ -11,6 +11,9 @@ const pkg = JSON.parse(
 
 export default defineConfig({
   define: { __SERVER_VERSION__: JSON.stringify(pkg.version) },
+  // wxt/browser 只做「取全局 browser/chrome」一件事，必须内联进单文件产物：
+  // 服务端零运行时依赖（部署机上没有 node_modules），外置 import 会让 server.mjs 起不来。
+  ssr: { noExternal: ['wxt', '@wxt-dev/browser'] },
   build: {
     ssr: 'server/index.ts',
     outDir: 'server/dist',
