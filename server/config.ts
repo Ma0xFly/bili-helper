@@ -38,14 +38,11 @@ function envString(
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
 }
 
-function envInt(env: Record<string, string | undefined>, key: string, fallback: number): number {
-  const parsed = Number(env[key])
-  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback
-}
-
 /**
- * 条数类上限必须是显式正整数：写错回落默认可以接受，但绝不能把「0 条上限」当成合法配置——
- * 那会让每次请求都清空缓存重算向量，比不设上限更糟。
+ * 正整数型上限（条数 / 字节数）统一走这一条：写错回落默认可以接受，但绝不能把「0 上限」
+ * 当成合法配置——条数 0 会让每次请求都清空缓存重算向量；字节 0 会让所有请求体被拒。
+ * 只认显式整数：`1.5` 这类「看起来接近但语义不明」的值一律回落默认（旧 envInt 会截断成 1，
+ * 对字节上限尤其危险），口径由 server/config.test.ts 锁定。
  */
 function envPositiveInt(
   env: Record<string, string | undefined>,
@@ -94,7 +91,7 @@ export function readServerConfig(
     },
     token: envString(env, 'AI_SERVER_TOKEN'),
     allowOrigin: envString(env, 'AI_SERVER_ORIGIN', '*'),
-    maxBodyBytes: envInt(env, 'AI_SERVER_MAX_BODY_BYTES', DEFAULT_MAX_BODY_BYTES),
+    maxBodyBytes: envPositiveInt(env, 'AI_SERVER_MAX_BODY_BYTES', DEFAULT_MAX_BODY_BYTES),
     port: envPort(env),
     host: envString(env, 'AI_SERVER_HOST', DEFAULT_HOST),
     storageFile: envString(env, 'AI_SERVER_STORAGE_FILE'),

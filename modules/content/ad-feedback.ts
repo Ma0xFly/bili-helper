@@ -71,6 +71,20 @@ export function adFeedbackKey(bvid: string, cid: number | null): string {
   return cid === null ? `${bvid}:` : `${bvid}:${cid}`
 }
 
+/**
+ * 反馈键 → {bvid,cid}（`adFeedbackKey` 的逆，唯一实现）：统计/诊断卡等只读消费方共用同一份
+ * 键格式，避免各自按冒号切一遍后对脏键的宽松口径漂移。形状不可识别返回 null（脏数据丢弃）。
+ */
+export function parseAdFeedbackKey(key: string): { bvid: string; cid: number | null } | null {
+  const separator = key.indexOf(':')
+  if (separator <= 0) return null
+  const bvid = key.slice(0, separator).trim()
+  if (bvid === '') return null
+  const cidText = key.slice(separator + 1).trim()
+  const cid = cidText === '' ? null : Number(cidText)
+  return { bvid, cid: cid !== null && Number.isFinite(cid) ? cid : null }
+}
+
 export async function readAdFeedback(bvid: string, cid: number | null): Promise<AdFeedback | null> {
   if (cid === null) return null
   const result = (await browser.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<

@@ -48,9 +48,15 @@ describe('readServerConfig（环境变量 → 设置）', () => {
     expect(config.storageFile).toBe('')
   })
 
-  it('非法数字（0/负数/非数字）回落默认，不产生 0 上限', () => {
-    const config = readServerConfig({ AI_SERVER_MAX_BODY_BYTES: '-5' })
-    expect(config.maxBodyBytes).toBe(DEFAULT_MAX_BODY_BYTES)
+  it('请求体上限只认显式正整数：0/负数/非数字/小数回落默认（1.5 不截断成 1 字节）', () => {
+    expect(readServerConfig({ AI_SERVER_MAX_BODY_BYTES: '1048576' }).maxBodyBytes).toBe(1_048_576)
+    expect(readServerConfig({ AI_SERVER_MAX_BODY_BYTES: ' 2048 ' }).maxBodyBytes).toBe(2048)
+    for (const raw of ['-5', '0', 'abc', '1.5', '  ']) {
+      expect(
+        readServerConfig({ AI_SERVER_MAX_BODY_BYTES: raw }).maxBodyBytes,
+        `AI_SERVER_MAX_BODY_BYTES=${JSON.stringify(raw)}`,
+      ).toBe(DEFAULT_MAX_BODY_BYTES)
+    }
     expect(readServerConfig({ PORT: '9000' }).port).toBe(9000)
   })
 

@@ -80,7 +80,7 @@ describe('lookupCorpusCandidates：输入校验', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('invalid')
-    expect(result.reason).toContain('BV 号格式不对')
+    expect(result.code).toBe('bad-bvid')
     expect(metaCalls).toEqual([])
   })
 
@@ -90,7 +90,7 @@ describe('lookupCorpusCandidates：输入校验', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('invalid')
-    expect(result.reason).toContain('时间点格式不对')
+    expect(result.code).toBe('bad-time')
     expect(metaCalls).toEqual([])
   })
 
@@ -103,8 +103,8 @@ describe('lookupCorpusCandidates：输入校验', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('invalid')
-    expect(result.reason).toContain('超出视频时长')
-    expect(result.reason).toContain('10:00')
+    expect(result.code).toBe('out-of-range')
+    expect(result.detail).toEqual({ duration: 600 })
   })
 })
 
@@ -115,7 +115,7 @@ describe('lookupCorpusCandidates：采集失败不静默', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('collect')
-    expect(result.reason).toContain('没拿到视频信息')
+    expect(result.code).toBe('no-video')
     // 入口只需要用户粘贴的 BV 号：用规范视频 URL 复用既有 collectVideoMeta。
     expect(metaCalls[0]).toContain('/video/BV1xx411c7mD')
   })
@@ -127,7 +127,7 @@ describe('lookupCorpusCandidates：采集失败不静默', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('collect')
-    expect(result.reason).toContain('cid')
+    expect(result.code).toBe('no-cid')
   })
 
   it('采集器抛错：把原因转成可读提示', async () => {
@@ -136,8 +136,8 @@ describe('lookupCorpusCandidates：采集失败不静默', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('collect')
-    expect(result.reason).toContain('采集失败')
-    expect(result.reason).toContain('网络断了')
+    expect(result.code).toBe('collect-failed')
+    expect(result.detail).toEqual({ message: '网络断了' })
   })
 
   it('字幕与弹幕都为空：报没有可用语料', async () => {
@@ -146,7 +146,7 @@ describe('lookupCorpusCandidates：采集失败不静默', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('collect')
-    expect(result.reason).toContain('字幕或弹幕')
+    expect(result.code).toBe('no-sources')
   })
 })
 
@@ -217,6 +217,6 @@ describe('lookupCorpusCandidates：±30 秒窗口候选词', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.kind).toBe('empty')
-    expect(result.reason).toContain('窗口内没有字幕或弹幕')
+    expect(result.code).toBe('empty-window')
   })
 })

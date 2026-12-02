@@ -6,7 +6,11 @@
 //   - 本轮明确「不进检测写入侧」（源 issue #8 先只读），所以检测链路写反馈的代码一行不改，
 //     本模块只读不写；
 //   - 不新增存储键 = 不需要往配置备份里补字段，纠错统计天然不进备份。
-import { AD_FEEDBACK_STORAGE_KEY, normalizeAdFeedback } from './ad-feedback'
+import { AD_FEEDBACK_STORAGE_KEY, normalizeAdFeedback, parseAdFeedbackKey } from './ad-feedback'
+
+// 键格式的逆解析只维护在 ad-feedback.ts（adFeedbackKey 的同文件邻居）；这里保留旧导出名给
+// 统计卡消费方/测试，避免第二份「按冒号切」的实现悄悄漂移。
+export { parseAdFeedbackKey as parseFeedbackKey } from './ad-feedback'
 import { browser } from '../shared/browser'
 
 /** 最近记录展示条数上限（卡片空间有限，统计价值在计数趋势而不是逐条翻历史）。 */
@@ -39,17 +43,6 @@ export function emptyAdFeedbackStats(): AdFeedbackStats {
   return { notAdsCount: 0, missedAdsCount: 0, videoCount: 0, recent: [] }
 }
 
-/** 反馈存储键 `${bvid}:${cid}` → 展示用 {bvid,cid}；形状不可识别返回 null（脏数据丢弃）。 */
-export function parseFeedbackKey(key: string): { bvid: string; cid: number | null } | null {
-  const separator = key.indexOf(':')
-  if (separator <= 0) return null
-  const bvid = key.slice(0, separator).trim()
-  if (bvid === '') return null
-  const cidText = key.slice(separator + 1).trim()
-  const cid = cidText === '' ? null : Number(cidText)
-  return { bvid, cid: cid !== null && Number.isFinite(cid) ? cid : null }
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
@@ -70,7 +63,7 @@ export function aggregateAdFeedback(
   for (const [key, value] of Object.entries(raw)) {
     const feedback = normalizeAdFeedback(value)
     if (feedback === null) continue
-    const parsedKey = parseFeedbackKey(key)
+    const parsedKey = parseAdFeedbackKey(key)
     if (parsedKey === null) continue
     videoCount += 1
     const push = (kind: AdFeedbackStatKind, intervals: readonly { start: number; end: number }[]): void => {

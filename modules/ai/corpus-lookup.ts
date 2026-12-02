@@ -1,7 +1,9 @@
 // 「粘贴 BV 号 + 时间点 → 候选广告词」的编排层（设置页补录入口）。
 // 采集与候选提取一律复用既有模块：视频元数据/字幕/弹幕走 modules/video/collectors，
 // 文本窗口切候选词走 modules/ai/corpus-candidates（与面板「漏检补录」同源口径），
-// 不在设置页另写一套解析。本模块只做三件事：输入校验、±30 秒窗口取交集、失败原因可读化。
+// 不在设置页另写一套解析。本模块只做三件事：输入校验、±30 秒窗口取交集、失败原因结构化。
+// 失败文案与时间格式化属于 UI 层（entrypoints/options/lookup-messages.ts），这里只返回
+// code + 参数，避免非 UI 模块把「03:20」这类展示口径写死。
 //
 // 为什么窗口固定 ±30 秒：面板漏检补录就是这个口径（当前播放位置前后各 30 秒），
 // 同一个广告段从设置页补录与从面板补录应该得到同一批候选词。
@@ -45,17 +47,6 @@ export function parseTimePoint(source: string): number | null {
   return hours * 3600 + minutes * 60 + seconds
 }
 
-/** 秒 → mm:ss（≥1 小时才带小时位）：只用于窗口/时长提示，与 UI 的完整时间码无关。 */
-function formatSeconds(totalSeconds: number): string {
-  const total = Math.max(0, Math.floor(totalSeconds))
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  const mm = String(minutes).padStart(2, '0')
-  const ss = String(seconds).padStart(2, '0')
-  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`
-}
-
 /** 采集依赖：默认走真实采集器；单测注入桩，避免真打 B 站。 */
 export interface CorpusLookupDeps {
   collectVideoMeta: (source?: string) => Promise<VideoMeta | null>
@@ -87,11 +78,29 @@ export interface CorpusLookupSuccess {
   sourceTexts: CorpusLookupSourceTexts
 }
 
+/** 失败码：UI 层据此选文案与参数，不在数据层拼展示字符串。 */
+export type CorpusLookupFailureCode =
+  | 'bad-bvid'
+  | 'bad-time'
+  | 'no-video'
+  | 'no-cid'
+  | 'out-of-range'
+  | 'collect-failed'
+  | 'no-sources'
+  | 'empty-window'
+
 export interface CorpusLookupFailure {
   ok: false
   /** invalid=输入不合法；collect=采集失败；empty=窗口内没有可提取语料。 */
   kind: 'invalid' | 'collect' | 'empty'
-  reason: string
+  code: CorpusLookupFailureCode
+  /** 结构化参数：时长/窗口起止为秒，message 是底层错误原文；展示格式化交给 UI 层。 */
+  detail?: {
+    duration?: number
+    start?: number
+    end?: number
+    message?: string
+  }
 }
 
 export type CorpusLookupResult = CorpusLookupSuccess | CorpusLookupFailure
@@ -117,19 +126,11 @@ export async function lookupCorpusCandidates(
 ): Promise<CorpusLookupResult> {
   const bvid = parseBvid(input.bvid)
   if (bvid === null) {
-    return {
-      ok: false,
-      kind: 'invalid',
-      reason: 'BV 号格式不对：应为 BV + 10 位字母数字（如 BV1xx411c7mD）',
-    }
+    return { ok: false, kind: 'invalid', code: 'bad-bvid' }
   }
   const timePoint = parseTimePoint(input.timePoint)
   if (timePoint === null) {
-    return {
-      ok: false,
-      kind: 'invalid',
-      reason: '时间点格式不对：填秒数（如 200）或 mm:ss（如 03:20）',
-    }
+    return { ok: false, kind: 'invalid', code: 'bad-time' }
   }
   let meta: VideoMeta | null
   let subtitles: Subtitle[]
@@ -139,34 +140,18 @@ export async function lookupCorpusCandidates(
     // 采集器自然走 view 接口）。
     meta = await deps.collectVideoMeta(`https://www.bilibili.com/video/${bvid}/`)
     if (meta === null) {
-      return {
-        ok: false,
-        kind: 'collect',
-        reason: '没拿到视频信息：BV 号不存在、接口请求失败或当前网络不可用',
-      }
+      return { ok: false, kind: 'collect', code: 'no-video' }
     }
     if (meta.cid === undefined) {
       // view 接口失败时 collectVideoMeta 返回 {cid:undefined,title:'',duration:0} 的基线形状；
       // 有标题/时长却缺 cid 才是播放器接口异常，两者提示分开，用户才知道该重试还是换 BV。
       if (meta.title === '' && meta.duration === 0) {
-        return {
-          ok: false,
-          kind: 'collect',
-          reason: '没拿到视频信息：BV 号不存在、接口请求失败或当前网络不可用',
-        }
+        return { ok: false, kind: 'collect', code: 'no-video' }
       }
-      return {
-        ok: false,
-        kind: 'collect',
-        reason: '没拿到播放器 cid：视频信息接口请求失败（可能未登录或接口限流）',
-      }
+      return { ok: false, kind: 'collect', code: 'no-cid' }
     }
     if (meta.duration > 0 && timePoint > meta.duration) {
-      return {
-        ok: false,
-        kind: 'invalid',
-        reason: `时间点超出视频时长（本片约 ${formatSeconds(meta.duration)}），填视频里的时间点`,
-      }
+      return { ok: false, kind: 'invalid', code: 'out-of-range', detail: { duration: meta.duration } }
     }
     ;[subtitles, danmaku] = await Promise.all([
       deps.collectSubtitles(meta),
@@ -176,7 +161,8 @@ export async function lookupCorpusCandidates(
     return {
       ok: false,
       kind: 'collect',
-      reason: `采集失败：${error instanceof Error ? error.message : String(error)}`,
+      code: 'collect-failed',
+      detail: { message: error instanceof Error ? error.message : String(error) },
     }
   }
   const start = Math.max(0, timePoint - CORPUS_LOOKUP_WINDOW_SECONDS)
@@ -188,11 +174,7 @@ export async function lookupCorpusCandidates(
     .filter((item) => item.time >= start && item.time < end)
     .map((item) => item.text)
   if (subtitles.length === 0 && danmaku.length === 0) {
-    return {
-      ok: false,
-      kind: 'collect',
-      reason: '这个视频没有可用的字幕或弹幕（可能未登录、无字幕轨或接口请求失败）',
-    }
+    return { ok: false, kind: 'collect', code: 'no-sources' }
   }
   // 候选优先取字幕（信号最密）；字幕窗口提不出时才用窗口内弹幕文本走同一套切分口径。
   let candidates = extractCorpusCandidates(subtitles, start, end)
@@ -203,11 +185,7 @@ export async function lookupCorpusCandidates(
     candidates = extractCorpusCandidates(danmakuLines, start, end)
   }
   if (subtitleTexts.length === 0 && danmakuTexts.length === 0) {
-    return {
-      ok: false,
-      kind: 'empty',
-      reason: `窗口内没有字幕或弹幕（±30 秒：${formatSeconds(start)}–${formatSeconds(end)}），换个时间点试试`,
-    }
+    return { ok: false, kind: 'empty', code: 'empty-window', detail: { start, end } }
   }
   return {
     ok: true,

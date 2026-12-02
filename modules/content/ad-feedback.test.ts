@@ -143,3 +143,19 @@ describe('反馈存储', () => {
     expect(map[adFeedbackKey('BV1new', 99)]).toBeDefined()
   })
 })
+
+describe('parseAdFeedbackKey：adFeedbackKey 的逆（统计卡共用的唯一键解析）', () => {
+  it('键 → {bvid,cid} 与 adFeedbackKey 往返一致；脏键返回 null', async () => {
+    const { adFeedbackKey, parseAdFeedbackKey } = await import('./ad-feedback')
+    expect(parseAdFeedbackKey(adFeedbackKey('BV1xx411c7mD', 111))).toEqual({
+      bvid: 'BV1xx411c7mD',
+      cid: 111,
+    })
+    expect(parseAdFeedbackKey(adFeedbackKey('BV1xx411c7mD', null))).toEqual({
+      bvid: 'BV1xx411c7mD',
+      cid: null,
+    })
+    expect(parseAdFeedbackKey(':111')).toBeNull()
+    expect(parseAdFeedbackKey('没有冒号')).toBeNull()
+  })
+})
