@@ -26,6 +26,28 @@ export interface CorpusFileMeta {
   defaultWeight: number
 }
 
+/** 词条来源定位（语料体检失败信息用；运行时的 CorpusSignal 不带，避免改变哈希输入）。 */
+export interface CorpusOrigin {
+  /** 来源词库文件名（如 scripts.md）。 */
+  file: string
+  /** 1-based 行号。 */
+  line: number
+}
+
+/** 带来源定位的词条（仅体检解析返回，不参与运行时加载）。 */
+export interface LocatedCorpusSignal extends CorpusSignal {
+  origin: CorpusOrigin
+}
+
+/** 体检发现的脏行：既不是注释/空行，也解析不出合法词条。 */
+export interface CorpusLineIssue {
+  origin: CorpusOrigin
+  /** 原始行内容（trim 后）。 */
+  text: string
+  /** 给维护者看的原因。 */
+  reason: string
+}
+
 /** 词库文件名 → 信号类别与默认权重。文件名即元信息，不维护额外清单文件。 */
 export function corpusFileMeta(filename: string): CorpusFileMeta | null {
   if (filename === 'scripts.md') return { category: 'scripts', kind: 'script', defaultWeight: 2 }
@@ -64,6 +86,36 @@ export function parseCorpusSource(source: string, meta: CorpusFileMeta): CorpusS
     if (parsed) signals.push({ ...parsed, kind: meta.kind, category: meta.category })
   }
   return signals
+}
+
+/**
+ * 体检用解析：与运行时 `parseCorpusSource` 共用 `parseCorpusLine` 的行规则，额外保留来源
+ * file:line，并把会被运行时静默跳过的脏行显式报出来（运行时加载不经过这里，词库格式与
+ * 加载逻辑不变）。
+ */
+export function parseCorpusSourceLocated(
+  source: string,
+  meta: CorpusFileMeta,
+  file: string,
+): { signals: LocatedCorpusSignal[]; issues: CorpusLineIssue[] } {
+  const signals: LocatedCorpusSignal[] = []
+  const issues: CorpusLineIssue[] = []
+  source.split('\n').forEach((line, index) => {
+    const trimmed = line.trim()
+    if (trimmed === '' || trimmed.startsWith('#')) return
+    const origin: CorpusOrigin = { file, line: index + 1 }
+    const parsed = parseCorpusLine(line, meta.defaultWeight)
+    if (!parsed) {
+      issues.push({
+        origin,
+        text: trimmed,
+        reason: '格式非法：词条不能为空或含未转义的 |，权重须为正整数',
+      })
+      return
+    }
+    signals.push({ ...parsed, kind: meta.kind, category: meta.category, origin })
+  })
+  return { signals, issues }
 }
 
 // 构建期打包词库：扩展运行时没有独立资源路径，不能运行时 fetch md，必须构建期打进 bundle。
