@@ -7,22 +7,25 @@ import { errorInfoFrom, AiError } from '../../shared/error'
 import type { AiSettings } from '../../settings'
 import { resolveDetectEndpoint } from '../../settings'
 import type {
-  AiCapabilities,
+  AiBackend,
   ChatInput,
+  CompleteTextInput,
   DetectAdsInput,
   DetectAdsResult,
   SummarizeInput,
   SummarizeResult,
 } from '../port'
 import { buildChatMessages, buildSummaryMessages, parseSummarizeResponse } from '../prompts'
-import { chatCompletionStream, type ChatEndpoint } from '../llm/client'
+import { chatCompletion, chatCompletionStream, withDeadline, type ChatEndpoint } from '../llm/client'
 import { runRagDetect, type DetectHooks } from '../rag/detect'
 import { recordAiFailure, type AiFailureFeature } from '../diagnostics-log'
 
 /** 总结的流式死线：流式靠持续分块保活，不再受非流式 120 秒限制，但仍要有界。 */
 const SUMMARIZE_STREAM_TIMEOUT_MS = 300_000
+/** 低频单次补全的死线：设置页按钮不能无限转圈（词库提取只处理一个 ±30s 窗口）。 */
+const COMPLETE_TEXT_TIMEOUT_MS = 60_000
 
-export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}): AiCapabilities {
+export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}): AiBackend {
   const endpoint: ChatEndpoint = {
     baseUrl: settings.apiUrl,
     model: settings.model,
@@ -122,6 +125,25 @@ export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}
         logFailure('提问', error)
         handlers.onEvent({ type: 'end', error: errorInfoFrom(error) })
       }
+    },
+
+    /**
+     * 低频维护动作（词库模型提取）：非流式一次性补全，走与检测相同的端点解析。
+     * 空正文按 parse 错误处理（端点可能回了错误页/非补全体），不能让上层拿空串当候选。
+     */
+    async completeText(input: CompleteTextInput): Promise<string> {
+      const { content } = await chatCompletion({
+        endpoint: detectEndpoint,
+        messages: [
+          { role: 'system', content: input.system },
+          { role: 'user', content: input.user },
+        ],
+        signal: withDeadline(input.signal, COMPLETE_TEXT_TIMEOUT_MS),
+      })
+      if (content.trim() === '') {
+        throw new AiError('parse', '端点返回了空回复（可能回了错误页或非流式内容）')
+      }
+      return content
     },
   }
 }

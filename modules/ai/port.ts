@@ -129,3 +129,23 @@ export interface AiCapabilities {
   /** 返回的 Promise 在有事件流后总是 resolve（终止性由 end 事件承担）；流开始前的失败会 reject。 */
   chat(input: ChatInput, handlers: ChatHandlers): Promise<void>
 }
+
+/**
+ * 单次非流式补全输入：低频维护动作（设置页词库模型提取）用。
+ * 不塞进 chat 的 SSE 契约——它不是多轮对话，调用方只要一段完整文本。
+ */
+export interface CompleteTextInput {
+  system: string
+  user: string
+  /** 服务端 /ai/chat 的上下文校验要求 video.bvid；也用于提示词里的视频定位。 */
+  video: VideoMeta
+  signal?: AbortSignal
+}
+
+/**
+ * 后端能力全集：三个主能力 + 一个低频单次补全。
+ * resolveBackend 返回此类型；调用方仍只经统一入口按 settings.mode 拿后端（ADR-0003）。
+ */
+export interface AiBackend extends AiCapabilities {
+  completeText(input: CompleteTextInput): Promise<string>
+}

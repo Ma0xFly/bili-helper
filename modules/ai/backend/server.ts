@@ -9,10 +9,11 @@ import type { AiSettings } from '../../settings'
 import { isAbortError, mapNetworkError, mapResponseError } from '../llm/client'
 import { parseDigest, parsePoints } from '../prompts'
 import type {
-  AiCapabilities,
+  AiBackend,
   AiChatEvent,
   ChatHandlers,
   ChatInput,
+  CompleteTextInput,
   DetectAdsInput,
   DetectAdsResult,
   SummarizeInput,
@@ -179,7 +180,7 @@ async function relayChatStream(
   }
 }
 
-export function createServerBackend(settings: AiSettings): AiCapabilities {
+export function createServerBackend(settings: AiSettings): AiBackend {
   const baseUrl = settings.serverBaseUrl.trim().replace(/\/+$/, '')
   const token = settings.serverToken.trim()
 
@@ -266,6 +267,58 @@ export function createServerBackend(settings: AiSettings): AiCapabilities {
       const body = response.body
       if (!body) throw new AiError('parse', '服务器没有返回 SSE 流')
       await relayChatStream(body, handlers, input.signal)
+    },
+
+    /**
+     * 低频维护动作（词库模型提取）：复用 /ai/chat 该有的同一条转发通道，
+     * 把 system+user 合成一条 user 消息（服务端契约只接受 user/assistant 轮次），
+     * 收集 SSE message 分块成完整文本；流内错误以 AiError 抛出，UI 展示可读原因。
+     */
+    async completeText(input: CompleteTextInput): Promise<string> {
+      ensureReady()
+      let response: Response
+      try {
+        response = await fetch(serverUrl(AI_PATHS.chat), {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            messages: [{ role: 'user', content: `${input.system}\n\n${input.user}` }],
+            context: { video: input.video, subtitles: [], danmaku: [], comments: [] },
+          }),
+          signal: input.signal,
+        })
+      } catch (cause) {
+        throw mapNetworkError(cause)
+      }
+      if (!response.ok) throw mapResponseError(response)
+      const body = response.body
+      if (!body) throw new AiError('parse', '服务器没有返回 SSE 流')
+      let content = ''
+      let failure: AiErrorInfo | null = null
+      let emitted = false
+      await relayChatStream(
+        body,
+        {
+          onEvent: (event) => {
+            if (event.type === 'message') {
+              emitted = true
+              content += event.chunk
+            } else if (event.type === 'end' && event.error) {
+              failure = event.error
+            }
+          },
+        },
+        input.signal,
+      )
+      if (failure !== null) {
+        // TS 控制流对「闭包内赋值」识别有限：显式窄化避免把 end.error 丢成 unknown。
+        const info = failure as AiErrorInfo
+        throw new AiError(info.kind, info.message)
+      }
+      if (!emitted || content.trim() === '') {
+        throw new AiError('parse', '模型没有返回可用内容（服务器流为空）')
+      }
+      return content
     },
   }
 }

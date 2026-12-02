@@ -5,13 +5,17 @@
 // 不会因为采集失败/无数据而白调模型。模型只返回候选短语供人工挑选，
 // 本模块不写词库、不改任何存储，入库仍走 user-corpus 的逐条校验。
 //
-// 用去广告专用端点（未单独配置时按 settings 规则继承对话端点）：补录是低频维护动作，
-// 但仍按 ADR-0017 的省 token 口径走「约束型结构化任务用便宜模型」。
+// 后端选择与检测链路同源（ADR-0003）：经 resolveBackend(settings) 按 settings.mode 取后端，
+// server 模式走服务端转发、local/auto 保持直连（auto 先 server 失败再回退 local）——
+// 设置页不能成为绕过模式分派的旁路（否则 server 用户会把浏览器本地端点/Key 发出去用）。
+// local 仍按 ADR-0017 的省 token 口径走去广告专用端点（未单独配置时继承对话端点）。
 
-import { readAiSettings, resolveDetectEndpoint } from '../settings'
-import type { AiSettings, DetectEndpoint } from '../settings'
-import { chatCompletion, withDeadline } from './llm/client'
+import { readAiSettings } from '../settings'
+import type { AiSettings } from '../settings'
+import { withDeadline } from './llm/client'
 import type { OpenAiChatMessage } from './llm/client'
+import { resolveBackend } from './backend/resolve'
+import type { CompleteTextInput } from './port'
 
 export const MAX_SUGGESTED_CANDIDATES = 8
 /** 送模型的字幕行上限（窗口最多 ±30 秒，120 行足够；防长视频字幕把 prompt 撑爆）。 */
@@ -37,7 +41,8 @@ export interface CorpusSuggestionInput {
 
 export interface CorpusSuggestionDeps {
   readSettings: () => Promise<AiSettings>
-  chat: (endpoint: DetectEndpoint, messages: OpenAiChatMessage[]) => Promise<string>
+  /** 一次非流式补全：默认经 resolveBackend(settings) 走当前模式（local 直连 / server 转发 / auto）。 */
+  completeText: (settings: AiSettings, input: CompleteTextInput) => Promise<string>
 }
 
 export type CorpusSuggestionResult =
@@ -114,14 +119,41 @@ export function parseSuggestedCandidates(
 
 const defaultDeps: CorpusSuggestionDeps = {
   readSettings: readAiSettings,
-  chat: async (endpoint, messages) => {
-    const result = await chatCompletion({
-      endpoint,
-      messages,
-      signal: withDeadline(undefined, SUGGEST_TIMEOUT_MS),
-    })
-    return result.content
-  },
+  completeText: (settings, input) =>
+    resolveBackend(settings).completeText({
+      ...input,
+      signal: withDeadline(input.signal, SUGGEST_TIMEOUT_MS),
+    }),
+}
+
+/** 按模式检查后端是否配置好：server 模式只看服务端端点，local/auto 看对话端点。 */
+function missingBackendReason(settings: AiSettings): string | null {
+  const localReady = settings.apiUrl.trim() !== '' && settings.model.trim() !== ''
+  const serverReady = settings.serverBaseUrl.trim() !== ''
+  if (settings.mode === 'server') {
+    return serverReady ? null : '模型提取需要先在「连接」页配置服务器端点（当前未配置）'
+  }
+  if (settings.mode === 'auto') {
+    return localReady || serverReady
+      ? null
+      : '模型提取需要先在「连接」页配置对话端点或服务器端点（当前未配置）'
+  }
+  return localReady ? null : '模型提取需要先在「连接」页配置对话端点（当前未配置）'
+}
+
+/** 把已装配的消息折进统一的后端补全入参（system/user 分开，服务端适配器自行处理）。 */
+function buildCompleteTextRequest(input: CorpusSuggestionInput): CompleteTextInput {
+  const messages = buildCorpusSuggestionMessages(input)
+  return {
+    system: messages[0]?.content ?? '',
+    user: messages[1]?.content ?? '',
+    video: {
+      bvid: input.bvid,
+      cid: undefined,
+      title: input.title,
+      duration: input.end,
+    },
+  }
 }
 
 /**
@@ -138,13 +170,8 @@ export async function suggestCorpusCandidates(
   } catch {
     return { ok: false, reason: '读取连接配置失败，请重试' }
   }
-  const endpoint = resolveDetectEndpoint(settings)
-  if (endpoint.baseUrl.trim() === '' || endpoint.model.trim() === '') {
-    return {
-      ok: false,
-      reason: '模型提取需要先在「连接」页配置对话端点（当前未配置）',
-    }
-  }
+  const missing = missingBackendReason(settings)
+  if (missing !== null) return { ok: false, reason: missing }
   if (
     compactLines(input.subtitles, MAX_SUGGESTED_SUBTITLE_LINES).length === 0 &&
     compactLines(input.danmaku, MAX_SUGGESTED_DANMAKU_LINES).length === 0
@@ -153,7 +180,7 @@ export async function suggestCorpusCandidates(
   }
   let raw: string
   try {
-    raw = await deps.chat(endpoint, buildCorpusSuggestionMessages(input))
+    raw = await deps.completeText(settings, buildCompleteTextRequest(input))
   } catch (error) {
     return {
       ok: false,

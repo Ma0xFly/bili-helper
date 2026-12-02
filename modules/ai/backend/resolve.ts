@@ -1,9 +1,9 @@
 // 后端分派唯一入口：settings.mode ∈ {local, server, auto} 是后端选择的唯一事实来源。
 // auto = 先 server；只在流开始前失败时回退 local——流已开始后的失败是终态，不重试、不换源
-// （回退会造出第二条事件流）。调用方只拿 AiCapabilities，永不感知后端。
+// （回退会造出第二条事件流）。调用方只拿 AiBackend，永不感知后端。
 
 import type { AiSettings } from '../../settings'
-import type { AiCapabilities, AiChatEvent, ChatHandlers } from '../port'
+import type { AiBackend, AiChatEvent, ChatHandlers } from '../port'
 import type { DetectHooks } from '../rag/detect'
 import { createLocalBackend } from './local'
 import { createServerBackend } from './server'
@@ -11,7 +11,7 @@ import { createServerBackend } from './server'
 /** resolveBackend 可注入的本地链路钩子：向量降级提示等内容脚本听的回调经此透传。 */
 export type BackendHooks = DetectHooks
 
-export function resolveBackend(settings: AiSettings, hooks: BackendHooks = {}): AiCapabilities {
+export function resolveBackend(settings: AiSettings, hooks: BackendHooks = {}): AiBackend {
   switch (settings.mode) {
     case 'server':
       return createServerBackend(settings)
@@ -23,7 +23,7 @@ export function resolveBackend(settings: AiSettings, hooks: BackendHooks = {}): 
   }
 }
 
-function createAutoBackend(settings: AiSettings, hooks: BackendHooks): AiCapabilities {
+function createAutoBackend(settings: AiSettings, hooks: BackendHooks): AiBackend {
   const server = createServerBackend(settings)
   const local = createLocalBackend(settings, hooks)
   return {
@@ -48,6 +48,12 @@ function createAutoBackend(settings: AiSettings, hooks: BackendHooks): AiCapabil
         await local.chat(input, handlers)
       }
     },
+    completeText: (input) =>
+      preferServer(
+        () => server.completeText(input),
+        () => local.completeText(input),
+        input.signal,
+      ),
   }
 }
 
