@@ -7,6 +7,7 @@
 
 import type { AdSegment } from '../ai/port'
 import { sortedAds } from './logic'
+import { browser } from '../shared/browser'
 
 export interface AdFeedbackInterval {
   start: number
@@ -72,7 +73,7 @@ export function adFeedbackKey(bvid: string, cid: number | null): string {
 
 export async function readAdFeedback(bvid: string, cid: number | null): Promise<AdFeedback | null> {
   if (cid === null) return null
-  const result = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<
+  const result = (await browser.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<
     string,
     unknown
   >
@@ -88,7 +89,7 @@ export async function writeAdFeedback(
 ): Promise<void> {
   const normalized = normalizeAdFeedback(feedback)
   if (normalized === null) return
-  const result = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<
+  const result = (await browser.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<
     string,
     unknown
   >
@@ -107,7 +108,7 @@ export async function writeAdFeedback(
     const byOldest = keys.sort((a, b) => map[a]!.updatedAt - map[b]!.updatedAt)
     for (const key of byOldest.slice(0, keys.length - AD_FEEDBACK_MAX_VIDEOS)) delete map[key]
   }
-  await chrome.storage.local.set({ [AD_FEEDBACK_STORAGE_KEY]: map })
+  await browser.storage.local.set({ [AD_FEEDBACK_STORAGE_KEY]: map })
 }
 
 // ---------- 纯逻辑：区间运算 ----------
