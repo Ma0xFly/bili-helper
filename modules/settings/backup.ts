@@ -1,5 +1,8 @@
 // 配置备份（导出 / 导入）：把「攒了很久的东西」一键带走——AI 端点与方案、功能开关与
-// 八维筛选规则、补录的广告词库、误判反馈。换浏览器、重装、多设备同步都用得上。
+// 八维筛选规则、补录的广告词库。换浏览器、重装、多设备同步都用得上。
+//
+// 广告误判反馈不进备份（隐私与作用域边界）：它是本机对具体视频的纠错记录，
+// 只服务本机检测；跟配置一起同步会让「换设备后第一次看某视频」被另一台机器的裁决影响。
 //
 // 密钥默认打码：导出文件里 apiKey/embedKey/detectApiKey/serverToken 一律替换为 ''，
 // 需要连密钥一起搬的用户显式勾选「包含密钥」（文案里说明这是明文）。
@@ -15,11 +18,6 @@ import type { AiSettings } from './index'
 import { readAiProfiles } from './profiles'
 import type { AiProfile } from './profiles'
 import { browser } from '../shared/browser'
-import {
-  AD_FEEDBACK_STORAGE_KEY,
-  normalizeAdFeedback,
-  type AdFeedback,
-} from '../content/ad-feedback'
 
 export const BACKUP_FORMAT = 'bili-helper-backup'
 export const BACKUP_VERSION = 1
@@ -37,7 +35,6 @@ export interface BackupPayload {
   profiles: AiProfile[]
   features: FeatureConfigMap
   corpus: UserCorpusEntry[]
-  adFeedback: Record<string, AdFeedback>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -60,12 +57,6 @@ export async function buildBackup(
   const settings = await readAiSettings()
   const profiles = await readAiProfiles()
   const raw = (await browser.storage.local.get(null)) as Record<string, unknown>
-  const feedbackRaw = isRecord(raw[AD_FEEDBACK_STORAGE_KEY]) ? raw[AD_FEEDBACK_STORAGE_KEY] : {}
-  const adFeedback: Record<string, AdFeedback> = {}
-  for (const [key, value] of Object.entries(feedbackRaw)) {
-    const entry = normalizeAdFeedback(value)
-    if (entry !== null) adFeedback[key] = entry
-  }
   const featureRaw = isRecord(raw.biliHelperFeatures) ? raw.biliHelperFeatures : {}
   // 中间用宽类型收集（mapped-type 逐键赋值要过一次收敛），出口整体归到精确形状。
   const features: Record<string, { config: unknown; enabled: boolean }> = {}
@@ -87,7 +78,6 @@ export async function buildBackup(
     profiles,
     features: features as FeatureConfigMap,
     corpus: await readUserCorpus(),
-    adFeedback,
   }
 }
 
@@ -128,8 +118,9 @@ export function parseBackup(text: string): Record<string, unknown> {
 }
 
 /**
- * 应用导入：AI 端点、配置方案、功能开关与规则、广告词库、误判反馈逐项落库。
+ * 应用导入：AI 端点、配置方案、功能开关与规则、广告词库逐项落库。
  * 返回 applied/skipped 摘要——部分坏数据不影响其余项落库。
+ * 旧版备份可能带 adFeedback 字段：明确忽略（误判反馈不随配置迁移，见文件头）。
  */
 export async function applyBackup(payload: unknown): Promise<ImportSummary> {
   const applied: string[] = []
@@ -205,33 +196,6 @@ export async function applyBackup(payload: unknown): Promise<ImportSummary> {
       else skipped.push(`广告词库（${result.reason}）`)
     } catch {
       skipped.push('广告词库（写入失败）')
-    }
-  }
-
-  // 5) 误判反馈：按视频条目合并（同 bvid:cid 以备份为准）。
-  if (isRecord(source.adFeedback)) {
-    const existing = (await browser.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
-    const map: Record<string, AdFeedback> = {}
-    for (const [key, value] of Object.entries(
-      isRecord(existing[AD_FEEDBACK_STORAGE_KEY]) ? (existing[AD_FEEDBACK_STORAGE_KEY] as Record<string, unknown>) : {},
-    )) {
-      const entry = normalizeAdFeedback(value)
-      if (entry !== null) map[key] = entry
-    }
-    let count = 0
-    for (const [key, value] of Object.entries(source.adFeedback as Record<string, unknown>)) {
-      const entry = normalizeAdFeedback(value)
-      if (entry === null) continue
-      map[key] = entry
-      count += 1
-    }
-    if (count > 0) {
-      try {
-        await browser.storage.local.set({ [AD_FEEDBACK_STORAGE_KEY]: map })
-        applied.push(`广告误判反馈 ${count} 个视频`)
-      } catch {
-        skipped.push('广告误判反馈（写入失败）')
-      }
     }
   }
 

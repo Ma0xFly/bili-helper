@@ -1,5 +1,6 @@
 // 配置备份测试：导出（密钥默认打码/可选包含、脏配置归一）、解析校验（坏 JSON/格式/版本）、
 // 导入（逐项落库、打码密钥不覆盖本机、坏项跳过不整包拒绝）。
+// 误判反馈明确不进备份（隐私/作用域边界），旧版备份里带 adFeedback 字段时导入忽略。
 import { describe, expect, it } from 'vitest'
 import {
   BACKUP_FORMAT,
@@ -13,7 +14,6 @@ import {
 import { readAiSettings, writeAiSettings } from './index'
 import { readFeatureConfigs, writeFeatureConfig } from '../features/config'
 import { addUserCorpusEntry, readUserCorpus } from '../ai/rag/user-corpus'
-import { AD_FEEDBACK_STORAGE_KEY } from '../content/ad-feedback'
 
 async function seedSettings(): Promise<void> {
   await writeAiSettings({
@@ -82,18 +82,26 @@ describe('导出', () => {
     expect(masked.serverBaseUrl).toBe('s')
   })
 
-  it('功能配置逐项归一（脏配置收敛）,词库与反馈一并带上', async () => {
+  it('功能配置逐项归一（脏配置收敛），词库一并带上；误判反馈不进备份', async () => {
     await chrome.storage.local.set({
       biliHelperFeatures: {
         videoFilter: { enabled: true, config: { titleKeywords: ['带货', '带货', ''], viewMin: -5 } },
       },
     })
     await addUserCorpusEntry({ text: '某某品牌', category: 'scripts', note: '' })
+    // 本机有纠错记录：导出对象里不得出现 adFeedback（设置页统计卡文案同口径）。
+    await chrome.storage.local.set({
+      biliHelperAdFeedback: {
+        'BV1xx411c7mD:1': { cid: 1, notAds: [{ start: 10, end: 20 }], missedAds: [], updatedAt: 1 },
+      },
+    })
     const backup = await buildBackup()
     expect(backup.features.videoFilter.enabled).toBe(true)
     expect(backup.features.videoFilter.config.titleKeywords).toEqual(['带货']) // 去重去空
     expect(backup.features.videoFilter.config.viewMin).toBeNull() // 负数收敛
     expect(backup.corpus.map((entry) => entry.text)).toEqual(['某某品牌'])
+    expect('adFeedback' in backup).toBe(false)
+    expect(await exportBackupText()).not.toContain('biliHelperAdFeedback')
   })
 })
 
@@ -128,7 +136,6 @@ describe('导入', () => {
       },
     },
     corpus: [{ text: '限时国补' }],
-    adFeedback: { 'BV1xx411c7mD:1': { cid: 1, notAds: [{ start: 10, end: 20 }], missedAds: [] } },
   }
 
   it('逐项落库并给出摘要；打码密钥不覆盖本机已有 Key', async () => {
@@ -143,10 +150,6 @@ describe('导入', () => {
     expect(features.videoFilter.config.titleKeywords).toEqual(['带货'])
     expect(features.videoFilter.config.durationMinSeconds).toBe(300)
     expect((await readUserCorpus()).map((entry) => entry.text)).toContain('限时国补')
-    const raw = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
-    expect(Object.keys(raw[AD_FEEDBACK_STORAGE_KEY] as Record<string, unknown>)).toEqual([
-      'BV1xx411c7mD:1',
-    ])
     expect(summary.applied.join(' ')).toContain('AI 端点')
     expect(summary.applied.join(' ')).toContain('广告词库')
   })
@@ -159,19 +162,18 @@ describe('导入', () => {
     expect(settings.serverToken).toBe('tok-from-backup')
   })
 
-  it('坏项跳过不整包拒绝：坏反馈条目丢弃，好项照常落库', async () => {
+  it('旧版备份里的 adFeedback 字段被忽略：不写本机、不计入 applied，好项照常落库', async () => {
     const summary = await applyBackup({
       ai: { apiUrl: 'https://partial.example/v1' },
       features: { videoFilter: 'garbage' },
       adFeedback: {
         'BV1aa:1': { cid: 1, notAds: [{ start: 1, end: 5 }], missedAds: [] },
-        'BV1bb:1': 'garbage',
       },
     })
     expect((await readAiSettings()).apiUrl).toBe('https://partial.example/v1')
-    const raw = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
-    expect(Object.keys(raw[AD_FEEDBACK_STORAGE_KEY] as Record<string, unknown>)).toEqual(['BV1aa:1'])
-    expect(summary.applied.join(' ')).toContain('误判反馈 1 个视频')
+    const raw = (await chrome.storage.local.get('biliHelperAdFeedback')) as Record<string, unknown>
+    expect(raw.biliHelperAdFeedback).toBeUndefined()
+    expect(summary.applied.join(' ')).not.toContain('误判反馈')
   })
 
   it('全空备份：不报错、零 applied', async () => {

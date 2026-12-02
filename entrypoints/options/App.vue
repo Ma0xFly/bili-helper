@@ -24,12 +24,15 @@ import {
 } from '../../modules/ai/rag/user-corpus'
 import type { UserCorpusEntry } from '../../modules/ai/rag/user-corpus'
 import {
+  STORAGE_KEY,
   readAiSettings,
   resolveDetectEndpoint,
   resolveEmbeddingEndpoint,
   writeAiSettings,
 } from '../../modules/settings'
 import type { AiMode, AiSettings } from '../../modules/settings'
+import { browser } from '../../modules/shared/browser'
+import { formatCorpusLookupFailure } from './lookup-messages'
 import { AiError } from '../../modules/shared/error'
 import {
   clearAiFailures,
@@ -60,6 +63,7 @@ import {
 import type { CorpusLookupSourceTexts } from '../../modules/ai/corpus-lookup'
 import { suggestCorpusCandidates } from '../../modules/ai/corpus-suggest'
 import { formatPanelTimestamp } from '../../modules/ai/panel-logic'
+import { formatClockTime, formatDateTimeMinute } from '../../modules/shared/time-format'
 import {
   clearAdFeedbackStats,
   emptyAdFeedbackStats,
@@ -145,6 +149,34 @@ const form = reactive<FormModel>({
 
 const loadError = ref('')
 
+/** 设置表单的字段清单（与 AiSettings 同名同集合）：保存时只写有差异的字段。 */
+type SettingsField = keyof AiSettings & keyof FormModel
+const FORM_FIELDS: readonly SettingsField[] = [
+  'apiUrl',
+  'apiKey',
+  'model',
+  'apiFormat',
+  'embedBaseUrl',
+  'embedKey',
+  'embedModel',
+  'detectApiUrl',
+  'detectApiKey',
+  'detectModel',
+  'detectApiFormat',
+  'mode',
+  'serverBaseUrl',
+  'serverToken',
+  'adSkipEnabled',
+  'panelEnabled',
+  'chapterMarksEnabled',
+]
+
+/**
+ * 最近一次确认落库的设置快照：保存时只写「表单与快照的差异」，
+ * 避免整表单快照覆盖另一个标签页刚保存的字段（ADR-0004 的读-合并-写语义在 UI 侧的延伸）。
+ */
+const savedSettings = ref<AiSettings | null>(null)
+
 /** 存储值 → 表单（挂载回填与应用方案共用同一份搬运，避免两处漂移）。 */
 function applyStoredToForm(settings: AiSettings): void {
   form.apiUrl = settings.apiUrl
@@ -165,6 +197,7 @@ function applyStoredToForm(settings: AiSettings): void {
   form.adSkipEnabled = settings.adSkipEnabled
   form.panelEnabled = settings.panelEnabled
   form.chapterMarksEnabled = settings.chapterMarksEnabled
+  savedSettings.value = { ...settings }
 }
 
 onMounted(async () => {
@@ -174,8 +207,63 @@ onMounted(async () => {
     // 读取失败要给可见提示，而不是静默留下空表单。
     loadError.value = '设置加载失败，请刷新重试'
   }
+  // 另一个标签页/方案/备份导入改了设置：把远端字段合并进草稿，不静默丢、也不覆盖正在编辑的字段。
+  startStorageWatch()
   void loadProfiles()
 })
+
+function formPatch(): Partial<AiSettings> {
+  const saved = savedSettings.value
+  const patch: Record<string, unknown> = {}
+  for (const field of FORM_FIELDS) {
+    const next = form[field]
+    if (saved !== null && saved[field] === next) continue
+    patch[field] = next
+  }
+  return patch as Partial<AiSettings>
+}
+
+/**
+ * 远端设置合并：只回填「远端确实变了、且本地没有未保存草稿」的字段。
+ * 本地改过但没保存的字段保持用户输入，下一次保存会把差异一起写回（本地优先不静默丢）。
+ */
+function applyRemoteSettings(remote: AiSettings): void {
+  const previous = savedSettings.value
+  savedSettings.value = { ...remote }
+  if (previous === null) return
+  let modeMerged = false
+  for (const field of FORM_FIELDS) {
+    if (remote[field] === previous[field]) continue
+    if (form[field] !== previous[field]) continue
+    ;(form as unknown as Record<SettingsField, unknown>)[field] = remote[field]
+    if (field === 'mode') modeMerged = true
+  }
+  if (modeMerged) fallbackWanted.value = remote.mode === 'auto'
+}
+
+let stopStorageWatch: (() => void) | undefined
+
+function startStorageWatch(): void {
+  const listener = (changes: Record<string, unknown>, areaName: string): void => {
+    if (areaName !== 'sync' || !(STORAGE_KEY in changes)) return
+    // onChanged 的 newValue 形状不可信（可能被其它扩展/脚本写坏）：回读归一化后的设置再合并。
+    void readAiSettings()
+      .then(applyRemoteSettings)
+      .catch(() => undefined)
+  }
+  try {
+    browser.storage.onChanged.addListener(
+      listener as Parameters<typeof browser.storage.onChanged.addListener>[0],
+    )
+    stopStorageWatch = () =>
+      browser.storage.onChanged.removeListener(
+        listener as Parameters<typeof browser.storage.onChanged.addListener>[0],
+      )
+  } catch {
+    // 极端环境没有 onChanged：退化为只写差异，仍能避免整表单覆盖。
+    stopStorageWatch = undefined
+  }
+}
 
 // 运行模式的开关化表达：底层仍是 local/server/auto 三态，界面只问两个是非题。
 // fallbackWanted 记住「要回退」的意愿，服务器开关来回切时不丢这个选择。
@@ -221,7 +309,7 @@ async function toggleSetting(
   form[key] = value
   settingHint.value = null
   try {
-    await writeAiSettings({ [key]: value } as Partial<AiSettings>)
+    savedSettings.value = await writeAiSettings({ [key]: value } as Partial<AiSettings>)
     settingHint.value = { kind: 'ok', text: '已生效' }
   } catch {
     form[key] = !value // 写失败回拨，不留"界面开着但没生效"的假象
@@ -364,6 +452,8 @@ function toggleConsole(): void {
 
 onUnmounted(() => {
   if (consoleTimer !== undefined) window.clearInterval(consoleTimer)
+  stopStorageWatch?.()
+  stopStorageWatch = undefined
 })
 
 async function onClearFailures(): Promise<void> {
@@ -372,9 +462,7 @@ async function onClearFailures(): Promise<void> {
 }
 
 function failureTimeText(entry: AiFailureEntry): string {
-  const date = new Date(entry.time)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  return formatClockTime(entry.time)
 }
 
 /** 开销行的路径译名：终端里看代码词比看中文标签更快对上日志。 */
@@ -391,7 +479,7 @@ function costPathText(path: string): string {
 }
 
 function costTimeText(entry: DetectCostEntry): string {
-  return failureTimeText({ time: entry.time } as AiFailureEntry)
+  return formatClockTime(entry.time)
 }
 
 /** 开销合计：最近 N 次检测的 token 总量与零成本占比（缓存/双源/无命中）。 */
@@ -554,9 +642,15 @@ let saveTimer: number | undefined
 const saveHint = ref('')
 
 async function save(): Promise<void> {
+  const patch = formPatch()
   try {
-    await writeAiSettings({ ...form })
-    saveHint.value = '已保存'
+    if (Object.keys(patch).length === 0) {
+      saveHint.value = '没有需要保存的修改'
+    } else {
+      // 只写差异：另一个标签页同时改其它字段时，各自的部分写不会互相覆盖。
+      savedSettings.value = await writeAiSettings(patch)
+      saveHint.value = '已保存'
+    }
   } catch {
     // 写入失败要有明确提示而不是静默吞掉。
     saveHint.value = '保存失败，请重试'
@@ -860,7 +954,7 @@ async function runLookup(): Promise<void> {
       timePoint: lookupTime.value,
     })
     if (!result.ok) {
-      lookupHint.value = { kind: 'fail', text: result.reason }
+      lookupHint.value = { kind: 'fail', text: formatCorpusLookupFailure(result) }
       return
     }
     lookupContext.value = {
@@ -993,7 +1087,7 @@ async function exportCorpus(): Promise<void> {
 }
 
 // ---------- 配置备份（导出 / 导入）----------
-// 一键带走：AI 端点与方案、功能开关与八维规则、补录词库、误判反馈。
+// 一键带走：AI 端点与方案、功能开关与八维规则、补录词库（误判反馈只读统计，不随备份迁移）。
 // 密钥默认打码（空串 = 导入时保留本机现有 Key），勾选后才随文件明文导出。
 const backupIncludeSecrets = ref(false)
 const backupText = ref('')
@@ -1088,9 +1182,7 @@ function feedbackKindLabel(item: AdFeedbackStats['recent'][number]): string {
 }
 
 function feedbackTimeText(updatedAt: number): string {
-  const date = new Date(updatedAt)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return formatDateTimeMinute(updatedAt)
 }
 
 async function onClearFeedbackStats(): Promise<void> {
@@ -1941,7 +2033,7 @@ onMounted(loadFeedbackStats)
           <section class="card" aria-labelledby="backup-title">
             <h2 id="backup-title" class="card-title">配置备份（导出 / 导入）</h2>
             <p class="card-note">
-              一键带走：AI 端点与配置方案、功能开关与筛选规则、补录的广告词库、广告误判反馈。
+              一键带走：AI 端点与配置方案、功能开关与筛选规则、补录的广告词库。广告误判反馈只存本机、不随备份迁移。
               换浏览器、重装、多设备同步都用得上。默认<b>不含密钥</b>（导入时保留本机已有的
               Key），可放心共享；要连密钥一起搬再勾选下方选项。
             </p>

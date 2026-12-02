@@ -1435,7 +1435,7 @@ describe('auto 回退说明与 ADR-0003 真实行为一致', () => {
   })
 })
 
-// ---------- #21 词库补录与纠错统计 ----------
+// ---------- 词库补录与纠错统计 ----------
 
 /** B 站采集链路的 fetch 桩：view → nav → player/wbi/v2 → 字幕 JSON → 弹幕 XML。 */
 function stubBiliLookupFetch(
@@ -1503,7 +1503,7 @@ function stubBiliLookupFetch(
   return calls
 }
 
-describe('#21 广告词库：BV 号 + 时间点提取候选词', () => {
+describe('广告词库：BV 号 + 时间点提取候选词', () => {
   beforeEach(() => {
     // 采集器有页面生命周期缓存（player 接口/ wbi 密钥）：用例间清掉，避免串数据。
     resetPlayerApiCache()
@@ -1629,7 +1629,7 @@ describe('#21 广告词库：BV 号 + 时间点提取候选词', () => {
   })
 })
 
-describe('#21 误判纠错只读统计卡', () => {
+describe('误判纠错只读统计卡', () => {
   it('展示「不是广告 / 漏检补标」计数与最近记录，一键清空后回空态', async () => {
     await chrome.storage.local.set({
       [AD_FEEDBACK_STORAGE_KEY]: {
@@ -1691,5 +1691,74 @@ describe('#21 误判纠错只读统计卡', () => {
 
     expect(wrapper.text()).toContain('清空失败')
     expect(wrapper.findAll('.feedback-stat-item')).toHaveLength(1)
+  })
+})
+
+describe('多标签页并发保存（ADR-0004：读-合并-写语义）', () => {
+  it('两个写者各改不同字段：分别保存后两字段都在，不互相整表覆盖', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'https://a.example/v1', model: 'm-a' },
+    })
+    const tabA = mount(App)
+    const tabB = mount(App)
+    await flushPromises()
+
+    // A 改对话端点，B 同时改模型：两边都只保存自己改过的字段。
+    await chatField(tabA, 'input[type="url"]').setValue('https://a2.example/v1')
+    await tabB.find('input[aria-label="对话模型"]').setValue('m-b')
+    await saveSettingsButton(tabA).trigger('click')
+    await flushPromises()
+    await saveSettingsButton(tabB).trigger('click')
+    await flushPromises()
+
+    const stored = await storedSettings()
+    expect(stored.apiUrl).toBe('https://a2.example/v1')
+    expect(stored.model).toBe('m-b')
+    // B 未编辑的 apiUrl 被远端变更回填进草稿（onChanged 合并，不静默丢）。
+    expect(inputValue(chatField(tabB, 'input[type="url"]').element)).toBe('https://a2.example/v1')
+  })
+
+  it('本地有未保存草稿时，远端改动只回填未编辑字段，不覆盖正在编辑的字段', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        apiUrl: 'https://a.example/v1',
+        model: 'm-a',
+        serverBaseUrl: 'https://srv.example',
+      },
+    })
+    const tabA = mount(App)
+    const tabB = mount(App)
+    await flushPromises()
+
+    // B 正在编辑模型但没保存；A 保存了另一个字段（apiUrl）。
+    await tabB.find('input[aria-label="对话模型"]').setValue('m-b-draft')
+    await chatField(tabA, 'input[type="url"]').setValue('https://a2.example/v1')
+    await saveSettingsButton(tabA).trigger('click')
+    await flushPromises()
+
+    // B 的草稿保留，未编辑的 apiUrl 合入；随后保存把两处改动都写回。
+    expect(inputValue(tabB.find('input[aria-label="对话模型"]').element)).toBe('m-b-draft')
+    expect(inputValue(chatField(tabB, 'input[type="url"]').element)).toBe('https://a2.example/v1')
+    await saveSettingsButton(tabB).trigger('click')
+    await flushPromises()
+
+    const stored = await storedSettings()
+    expect(stored.model).toBe('m-b-draft')
+    expect(stored.apiUrl).toBe('https://a2.example/v1')
+  })
+
+  it('没有改动时点保存：不写整表快照，给出「没有需要保存的修改」', async () => {
+    await chrome.storage.sync.set({ aiAssistantSettings: { apiUrl: 'https://a.example/v1' } })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const setSpy = chrome.storage.sync.set as unknown as ReturnType<typeof vi.fn>
+    const callsBefore = setSpy.mock.calls.length
+    await saveSettingsButton(wrapper).trigger('click')
+    await flushPromises()
+
+    // 空差异不落库（否则会无谓触发其它标签页的 onChanged 合并）。
+    expect(setSpy.mock.calls.length).toBe(callsBefore)
+    expect(wrapper.text()).toContain('没有需要保存的修改')
   })
 })
