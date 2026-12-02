@@ -29,6 +29,8 @@ export interface AdMarkState {
   /** 相对进度条本体的横向百分比（标记层盒子 = 进度条几何）。 */
   leftPct: number
   widthPct: number
+  /** 广告段起点（秒）：命中区点击 / 浮层「跳到广告段起点」的跳转目标。 */
+  start: number
   productName: string
   range: string
   done: boolean

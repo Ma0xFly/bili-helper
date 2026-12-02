@@ -1,11 +1,23 @@
 // 进度条标记原生一体化：把广告底段与章节刻度注入 B 站原生进度条内部（轻 DOM），
-// 让标记长在进度条里而不是浮在它上面。注入层 pointer-events:none——点击、拖拽、
-// 悬停预览全部归原生进度条；「点在章节刻度上」经原生 seek 自然跳到章节起点，
-// 不再存在第二套点击逻辑。悬停提示（章节标题/商品名/「不是广告」）仍由 Shadow
-// 浮层渲染（保留设计 token 与按钮可达性），由注入层在原生条上的 mousemove 驱动。
+// 让标记长在进度条里而不是浮在它上面。
+//
+// 交互（ADR-0025，已真机复核）：视觉层 pointer-events:none 归原生；每个标记另挂一个
+// 透明命中区（pointer-events:auto）覆盖章节刻度 ±6px / 广告段 ±6px，点击 = seek 到
+// 该章节/广告段起点。命中区不拦截 mousedown/mousemove，原生拖拽照常工作——真机上从
+// 命中区按下拖到别处时原生 mouseup 落在进度条上，click 目标是进度条而不是命中元素，
+// 所以不会误触发跳转（不能用 capture 拦截，那会切断原生拖拽链）。
+//
+// 悬停提示（章节标题/商品名/「不是广告」）仍由 Shadow 浮层渲染，但显隐与原生控制层
+// 同源：控制层不可见（opacity/visibility 淡出）时提示立即收起，不再靠 UI 层 250ms
+// 轮询当门；控制层恢复可见由站点循环事件唤醒后重查。悬停 mousemove 按 rAF 合并
+// （一帧最多一次布局读），进度条矩形按元素缓存、scroll/resize/全屏后失效。
+//
+// 注入生命周期：事件驱动（loadedmetadata/fullscreenchange/SPA 路由等）唤醒 + 8s 兜底
+// （页面隐藏时停表），不再 1s 心跳；MutationObserver 盯住进度条子树，注入节点被 B 站
+// 移除时在同一微任务重注入；渲染按 key 增量更新（left/width/class/暗色），不清空重建。
 //
 // 回退：原生条找不到（B 站改版）或注入异常时置 ui.nativeMarksActive=false，
-// Shadow 层旧「几何镜像」渲染接管（MarksBoxTracker 口径），语义同现状。
+// Shadow 层旧「几何镜像」渲染接管（MarksBoxTracker 口径）。
 //
 // 轻 DOM 拿不到 Shadow root 的 --bh-* token：注入样式用 NATIVE_MARK_COLORS 常量
 // 生成（亮暗两套经容器 data-bhx-dark 切换），tests/theme-tokens.test.ts 把该常量
@@ -14,6 +26,7 @@
 import { ui } from './ui-state'
 import type { AdMarkState, ChapterMarkState } from './ui-state'
 import type { TimerApi, MarksPlayerAdapter } from './marks-box'
+import { createMutationBatch, type MutationBatch } from '../shared/mutation-batch'
 
 /** 与 overlay.css token 同值（亮/暗成对）；theme-tokens 测试对账。 */
 export const NATIVE_MARK_COLORS = {
@@ -30,12 +43,16 @@ const NATIVE_BAR_SELECTOR = '.bpx-player-progress'
 /** 注入样式与容器的命名空间（stop() 后零残留）。 */
 const STYLE_ID = 'bili-helper-native-marks-style'
 const CONTAINER_CLASS = 'bhx-marks'
-/** 悬停命中章节刻度的横向容差（px）。 */
-const CHAPTER_HIT_PX = 8
+/** 命中区：章节刻度横向 ±px（ADR-0025 定 6px）。 */
+const CHAPTER_HIT_PX = 6
+/** 命中区：广告段左右各外扩 px。 */
+const AD_HIT_PX = 6
+/** 悬停提示命中章节刻度的横向容差（比点击命中区略宽，便于看清 tooltip）。 */
+const CHAPTER_HOVER_PX = 8
 /** 指针从进度条移向提示卡（跨过原生预览区）的保活时长。 */
 const HOVER_GRACE_MS = 500
-/** 心跳：检查注入是否还活着（B 站重建播放器后重注入）。 */
-const HEARTBEAT_MS = 1_000
+/** 兜底同步节拍：页面隐藏时停表，事件漏掉的极端情况由它自愈。 */
+const SYNC_FALLBACK_MS = 8_000
 
 const NATIVE_MARKS_CSS = `
 .${CONTAINER_CLASS} {
@@ -66,6 +83,15 @@ const NATIVE_MARKS_CSS = `
 .${CONTAINER_CLASS} .bhx-tick.ai {
   background: ${NATIVE_MARK_COLORS.tickAiLight};
   opacity: 0.4;
+}
+.${CONTAINER_CLASS} .bhx-hit {
+  position: absolute;
+  top: -8px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  pointer-events: auto;
+  cursor: pointer;
 }
 .${CONTAINER_CLASS}[data-bhx-dark] .bhx-ad { background: ${NATIVE_MARK_COLORS.adFillDark}; }
 .${CONTAINER_CLASS}[data-bhx-dark] .bhx-tick { background: ${NATIVE_MARK_COLORS.tickOfficialDark}; }
@@ -98,45 +124,77 @@ export interface NativeMarksInjectorDeps {
   getMarks: () => AdMarkState[]
   getChapters: () => ChapterMarkState[]
   getDark: () => boolean
+  /** 命中区点击：跳到该标记起点（秒）。 */
+  seek?: (seconds: number) => void
+  /** rAF 调度（悬停 mousemove 合并；测试注入手动帧）。 */
+  requestFrame?: (callback: () => void) => number
+  cancelFrame?: (id: number) => void
+  /** 控制层是否可见（与原生控制层同源的提示显隐门）；默认按可见处理。 */
+  isBarVisible?: () => boolean
+  /** 页面是否隐藏（隐藏时兜底停表）。 */
+  isDocumentHidden?: () => boolean
 }
 
 export class NativeMarksInjector {
   private container: HTMLElement | null = null
   private styleElement: HTMLStyleElement | null = null
-  private heartbeat: number | null = null
+  private fallbackTimer: number | null = null
+  private running = false
   private signature = ''
   private barElement: HTMLElement | null = null
   private lastHoverEmit = ''
   private hideTimer: number | null = null
   /** 回退一次性日志哨兵：B 站改版注入失败只提醒一次，不刷屏。 */
   private fallbackLogged = false
+  /** 增量渲染的节点表：`kind:key` → 元素（保留节点身份，只改属性）。 */
+  private readonly nodes = new Map<string, HTMLElement>()
+  private barRect: DOMRect | null = null
+  private barRectElement: HTMLElement | null = null
+  private frameId: number | null = null
+  private pendingHoverX = 0
+  private pendingHoverY = 0
+  private barObserver: MutationBatch | null = null
 
-  private readonly onBarMouseMove: (event: MouseEvent) => void
-  private readonly onBarMouseLeave: () => void
-
-  constructor(private readonly deps: NativeMarksInjectorDeps) {
-    this.onBarMouseMove = (event) => this.handleMouseMove(event)
-    this.onBarMouseLeave = () => this.scheduleHide()
+  private readonly onBarMouseMove = (event: MouseEvent): void => this.queueHover(event)
+  private readonly onBarMouseLeave = (): void => this.scheduleHide()
+  private readonly invalidateBarRect = (): void => {
+    this.barRect = null
+    this.barRectElement = null
   }
 
+  constructor(private readonly deps: NativeMarksInjectorDeps) {}
+
   start(): void {
-    if (this.heartbeat !== null) return
-    this.heartbeat = this.deps.timers.setInterval(() => this.sync(), HEARTBEAT_MS)
+    if (this.running) return
+    this.running = true
     this.sync()
+    this.scheduleFallback()
   }
 
   stop(): void {
-    if (this.heartbeat !== null) {
-      this.deps.timers.clearInterval(this.heartbeat)
-      this.heartbeat = null
+    if (!this.running && !this.container) {
+      this.clearFallbackTimer()
+      this.teardown()
+      return
     }
+    this.running = false
+    this.clearFallbackTimer()
     this.teardown()
   }
 
-  /** 全屏切换等场景：立即重找进度条并重注入（不等心跳）。 */
-  recheck(): void {
-    this.barElement = null
+  /** 事件唤醒（媒体事件/全屏/可见性/SPA 路由）：立即重找条并重排兜底。 */
+  wake(_reason?: string): void {
+    if (!this.running) return
+    this.invalidateBarRect()
     this.sync()
+    this.scheduleFallback()
+  }
+
+  /** 全屏切换等场景：立即重找进度条并重注入（不等兜底）。 */
+  recheck(): void {
+    this.invalidateBarRect()
+    this.sync()
+    this.scheduleFallback()
   }
 
   dispose(): void {
@@ -155,6 +213,14 @@ export class NativeMarksInjector {
   endHover(): void {
     this.clearHideTimer()
     this.emitHover(null)
+  }
+
+  /** 控制层显隐同步（站点事件唤醒时调用）：控制层不可见 → 提示立即收起。 */
+  syncHoverVisibility(): void {
+    if (!this.isBarVisible()) {
+      this.clearHideTimer()
+      this.emitHover(null)
+    }
   }
 
   /** 单拍同步：确保注入活着、按数据签名重渲染、亮暗属性跟上。 */
@@ -183,10 +249,10 @@ export class NativeMarksInjector {
       return
     }
     this.fallbackLogged = false
-    this.render(marks, chapters, dark)
+    this.render(bar, marks, chapters, dark)
   }
 
-  // ---------- 内部 ----------
+  // ---------- 注入生命周期 ----------
 
   private ensureInjected(): HTMLElement | null {
     if (this.container?.isConnected && this.barElement?.isConnected) return this.barElement
@@ -214,6 +280,8 @@ export class NativeMarksInjector {
       this.barElement = bar
       bar.addEventListener('mousemove', this.onBarMouseMove)
       bar.addEventListener('mouseleave', this.onBarMouseLeave)
+      this.watchBar(bar)
+      this.injectGeometryListeners()
       ui.nativeMarksActive = true
       return bar
     } catch {
@@ -232,37 +300,172 @@ export class NativeMarksInjector {
     this.styleElement = style
   }
 
-  private render(marks: AdMarkState[], chapters: ChapterMarkState[], dark: boolean): void {
+  /** 盯住进度条子树：注入节点被 B 站移除时在同一微任务内重注入。 */
+  private watchBar(bar: HTMLElement): void {
+    this.barObserver?.disconnect()
+    const observer = createMutationBatch(() => {
+      if (this.container?.isConnected) return
+      this.invalidateBarRect()
+      this.sync()
+    })
+    observer.observe(bar, { childList: true })
+    this.barObserver = observer
+  }
+
+  private injectGeometryListeners(): void {
+    try {
+      window.addEventListener('scroll', this.invalidateBarRect, true)
+      window.addEventListener('resize', this.invalidateBarRect, true)
+      window.document.addEventListener('fullscreenchange', this.invalidateBarRect)
+    } catch {
+      // 极端环境：缓存失效退化为每帧重读，功能不受影响。
+    }
+  }
+
+  private removeGeometryListeners(): void {
+    try {
+      window.removeEventListener('scroll', this.invalidateBarRect, true)
+      window.removeEventListener('resize', this.invalidateBarRect, true)
+      window.document.removeEventListener('fullscreenchange', this.invalidateBarRect)
+    } catch {
+      // 已失效的文档：忽略。
+    }
+  }
+
+  // ---------- 增量渲染 ----------
+
+  private render(bar: HTMLElement, marks: AdMarkState[], chapters: ChapterMarkState[], dark: boolean): void {
     const container = this.container
     if (!container) return
     if (dark) container.dataset.bhxDark = 'true'
     else delete container.dataset.bhxDark
-    container.textContent = ''
+    const seen = new Set<string>()
+    // 1) 视觉层先按序更新（节点身份保留，只改 left/width/class）。
     for (const mark of marks) {
-      const el = window.document.createElement('div')
-      el.className = mark.done ? 'bhx-ad done' : 'bhx-ad'
+      const id = `ad:${mark.key}`
+      seen.add(id)
+      const el = this.upsert(container, id, mark.done ? 'bhx-ad done' : 'bhx-ad')
       el.style.left = `${mark.leftPct}%`
       el.style.width = `${Math.max(mark.widthPct, 0.2)}%`
       el.dataset.key = mark.key
-      container.appendChild(el)
     }
     for (const chapter of chapters) {
-      const el = window.document.createElement('div')
-      el.className = chapter.source === 'ai' ? 'bhx-tick ai' : 'bhx-tick'
+      const id = `tick:${chapter.key}`
+      seen.add(id)
+      const el = this.upsert(container, id, chapter.source === 'ai' ? 'bhx-tick ai' : 'bhx-tick')
       el.style.left = `${chapter.leftPct}%`
       el.dataset.key = chapter.key
+    }
+    // 2) 命中区压在最上层（透明、pointer-events:auto），点击 = seek 段起点。
+    for (const mark of marks) {
+      const id = `hit-ad:${mark.key}`
+      seen.add(id)
+      const el = this.upsertHit(container, id, 'bhx-hit bhx-hit-ad')
+      el.style.left = `calc(${mark.leftPct}% - ${AD_HIT_PX}px)`
+      el.style.width = `calc(${Math.max(mark.widthPct, 0.2)}% + ${AD_HIT_PX * 2}px)`
+      el.dataset.start = String(mark.start)
+    }
+    for (const chapter of chapters) {
+      const id = `hit-chapter:${chapter.key}`
+      seen.add(id)
+      const el = this.upsertHit(container, id, 'bhx-hit bhx-hit-chapter')
+      el.style.left = `calc(${chapter.leftPct}% - ${CHAPTER_HIT_PX}px)`
+      el.style.width = `${CHAPTER_HIT_PX * 2}px`
+      el.dataset.start = String(chapter.start)
+    }
+    // 3) 数据里已不存在的节点摘除。
+    for (const [id, el] of this.nodes) {
+      if (seen.has(id)) continue
+      el.remove()
+      this.nodes.delete(id)
+    }
+    void bar
+  }
+
+  private upsert(container: HTMLElement, id: string, className: string): HTMLElement {
+    let el = this.nodes.get(id)
+    if (!el) {
+      el = window.document.createElement('div')
       container.appendChild(el)
+      this.nodes.set(id, el)
+    }
+    if (el.className !== className) el.className = className
+    return el
+  }
+
+  private upsertHit(container: HTMLElement, id: string, className: string): HTMLElement {
+    let el = this.nodes.get(id)
+    if (!el) {
+      el = window.document.createElement('div')
+      el.className = className
+      el.style.background = 'transparent'
+      el.style.border = 'none'
+      el.addEventListener('click', () => this.handleHitClick(el as HTMLElement))
+      container.appendChild(el)
+      this.nodes.set(id, el)
+    }
+    if (el.className !== className) el.className = className
+    return el
+  }
+
+  private handleHitClick(el: HTMLElement): void {
+    const start = Number(el.dataset.start)
+    if (!Number.isFinite(start)) return
+    this.deps.seek?.(start)
+  }
+
+  // ---------- 悬停提示 ----------
+
+  private queueHover(event: MouseEvent): void {
+    this.pendingHoverX = event.clientX
+    this.pendingHoverY = event.clientY
+    if (this.frameId !== null) return
+    const schedule = this.deps.requestFrame
+    this.frameId = schedule
+      ? schedule(() => {
+          this.frameId = null
+          this.applyHover()
+        })
+      : this.nativeRequestFrame(() => {
+          this.frameId = null
+          this.applyHover()
+        })
+  }
+
+  private nativeRequestFrame(callback: () => void): number {
+    try {
+      return window.requestAnimationFrame(callback)
+    } catch {
+      callback()
+      return 0
     }
   }
 
-  private handleMouseMove(event: MouseEvent): void {
+  private cancelPendingFrame(): void {
+    if (this.frameId === null) return
+    if (this.deps.cancelFrame) this.deps.cancelFrame(this.frameId)
+    else {
+      try {
+        window.cancelAnimationFrame(this.frameId)
+      } catch {
+        // 取消失败：帧回调里会再判一次 bar 是否还在。
+      }
+    }
+    this.frameId = null
+  }
+
+  private applyHover(): void {
     const bar = this.barElement
     if (!bar || !this.container?.isConnected) return
     this.clearHideTimer()
-    const rect = bar.getBoundingClientRect()
-    if (rect.width <= 0) return
-    const fractionPct = ((event.clientX - rect.left) / rect.width) * 100
-    const chapterHitPct = (CHAPTER_HIT_PX / rect.width) * 100
+    if (!this.isBarVisible()) {
+      this.emitHover(null)
+      return
+    }
+    const rect = this.readBarRect(bar)
+    if (!rect || rect.width <= 0) return
+    const fractionPct = ((this.pendingHoverX - rect.left) / rect.width) * 100
+    const chapterHitPct = (CHAPTER_HOVER_PX / rect.width) * 100
 
     const chapter = this.deps
       .getChapters()
@@ -284,7 +487,7 @@ export class NativeMarksInjector {
     const playerRect =
       playerContainer?.getBoundingClientRect() ?? video?.getBoundingClientRect() ?? null
     if (!playerRect) return
-    const left = Math.min(Math.max(event.clientX - playerRect.left, 80), playerRect.width - 80)
+    const left = Math.min(Math.max(this.pendingHoverX - playerRect.left, 80), playerRect.width - 80)
     const previewHeight = this.nativePreviewHeight(bar)
     const bottom = playerRect.bottom - rect.top + previewHeight + 10
     this.emitHover({
@@ -295,11 +498,40 @@ export class NativeMarksInjector {
     })
   }
 
-  /** 原生悬停预览的可见高度：提示卡要落在预览之上，别盖住缩略图。 */
+  /** bar 矩形缓存：同一元素连续帧复用；scroll/resize/全屏/重注入后失效重读。 */
+  private readBarRect(bar: HTMLElement): DOMRect | null {
+    if (this.barRect && this.barRectElement === bar) return this.barRect
+    const rect = bar.getBoundingClientRect()
+    this.barRect = rect
+    this.barRectElement = bar
+    return rect
+  }
+
+  /**
+   * 原生悬停预览的可见高度：提示卡要落在预览之上，别盖住缩略图。
+   * 不能信 preview 的 `hidden` class——真机上预览可见时 class 仍带 hidden，
+   * 显隐由 popup 的 computed display 控制（探针实测）。
+   */
   private nativePreviewHeight(bar: HTMLElement): number {
     const preview = bar.querySelector<HTMLElement>('.bpx-player-progress-preview')
-    if (!preview || /hidden/.test(preview.className)) return 0
-    return preview.getBoundingClientRect().height
+    if (!preview) return 0
+    try {
+      const popup = bar.querySelector<HTMLElement>('.bpx-player-progress-popup')
+      if (popup && getComputedStyle(popup).display === 'none') return 0
+      const style = getComputedStyle(preview)
+      if (style.display === 'none' || style.visibility === 'hidden') return 0
+      return preview.getBoundingClientRect().height
+    } catch {
+      return 0
+    }
+  }
+
+  private isBarVisible(): boolean {
+    try {
+      return this.deps.isBarVisible ? this.deps.isBarVisible() : true
+    } catch {
+      return true
+    }
   }
 
   private scheduleHide(): void {
@@ -339,20 +571,56 @@ export class NativeMarksInjector {
     ui.barHover.ad = info.ad
   }
 
+  // ---------- 兜底同步节拍 ----------
+
+  private scheduleFallback(): void {
+    this.clearFallbackTimer()
+    if (!this.running) return
+    if (this.isDocumentHidden()) return
+    this.fallbackTimer = this.deps.timers.setTimeout(() => {
+      this.fallbackTimer = null
+      if (!this.running) return
+      this.sync()
+      this.scheduleFallback()
+    }, SYNC_FALLBACK_MS)
+  }
+
+  private clearFallbackTimer(): void {
+    if (this.fallbackTimer !== null) {
+      this.deps.timers.clearTimeout(this.fallbackTimer)
+      this.fallbackTimer = null
+    }
+  }
+
+  private isDocumentHidden(): boolean {
+    try {
+      return this.deps.isDocumentHidden?.() === true
+    } catch {
+      return false
+    }
+  }
+
   /** 摘除注入（回退/数据清空/dispose 共用）：节点、样式、监听、提示态全清。 */
   private teardown(): void {
+    this.cancelPendingFrame()
     this.clearHideTimer()
     this.emitHover(null)
+    this.removeGeometryListeners()
+    this.barObserver?.disconnect()
+    this.barObserver = null
     if (this.barElement) {
       this.barElement.removeEventListener('mousemove', this.onBarMouseMove)
       this.barElement.removeEventListener('mouseleave', this.onBarMouseLeave)
     }
     this.barElement = null
+    this.nodes.clear()
     this.container?.remove()
     this.container = null
     this.styleElement?.remove()
     this.styleElement = null
     this.signature = ''
+    this.barRect = null
+    this.barRectElement = null
     ui.nativeMarksActive = false
   }
 }
