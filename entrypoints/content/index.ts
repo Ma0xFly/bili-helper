@@ -22,16 +22,9 @@ import {
   syncOverlayGeometry,
 } from '../../modules/content/overlay-geometry'
 import { createMutationBatch } from '../../modules/shared/mutation-batch'
-import { formatCompactTime } from '../../modules/content/logic'
 import { readAdFeedback, writeAdFeedback } from '../../modules/content/ad-feedback'
-import {
-  mergeChapterSources,
-  parseViewPoints,
-  readChapterCache,
-  writeChapterCache,
-  type ChapterMark,
-} from '../../modules/content/chapters'
-import type { SummarySegment } from '../../modules/ai/port'
+import { readChapterCache, writeChapterCache } from '../../modules/content/chapters'
+import { ChapterSync } from '../../modules/content/chapter-sync'
 import { readAiSettings } from '../../modules/settings'
 import type { AiSettings } from '../../modules/settings'
 import { resolveBackend } from '../../modules/ai/backend/resolve'
@@ -361,13 +354,6 @@ export default defineContentScript({
     // 提示卡跨过原生预览区时的保活（指针离开进度条、进入提示卡的间隙防闪没）。
     ui.actions.keepBarHover = () => nativeMarks.keepHover()
     ui.actions.endBarHover = () => nativeMarks.endHover()
-    let chaptersEnabled = true
-    let chapterBvid: string | null = null
-    let chapterCid: number | undefined
-    let chapterDone = false
-    let chapterAttempts = 0
-    let chapterOfficial: ChapterMark[] = []
-    let chapterAi: SummarySegment[] = []
 
     function chapterTotalSeconds(): number {
       const video = findVideo()
@@ -377,76 +363,31 @@ export default defineContentScript({
         : 0
     }
 
-    function applyChapterMarks(): void {
-      const merged = mergeChapterSources(chapterOfficial, chapterAi)
-      const total = chapterTotalSeconds()
-      ui.chapterMarks = merged.map((chapter) => ({
-        key: `${chapter.source}:${Math.round(chapter.start * 10) / 10}`,
-        leftPct: total > 0 ? Math.min((chapter.start / total) * 100, 100) : 0,
-        start: chapter.start,
-        label: chapter.label,
-        timeText: formatCompactTime(chapter.start),
-        source: chapter.source,
-      }))
-      syncFallbackMarksBox()
-      console.info(
-        `[bili-helper] 章节标记：官方=${chapterOfficial.length} AI=${chapterAi.length} 上条=${ui.chapterMarks.length}`,
-      )
-    }
-
-    async function syncChapters(): Promise<void> {
-      const bvid = extractBvidFromUrl(window.location.href)
-      if (!chaptersEnabled || !bvid) {
-        chapterBvid = null
-        chapterDone = false
-        chapterAttempts = 0
-        chapterOfficial = []
-        chapterAi = []
-        ui.chapterMarks = []
+    // 采集/失效/几何重算的状态机在 modules/content/chapter-sync（可单测）：
+    //   - bvid 变化（含 popstate 后退）立即清空旧刻度与旧总结镜像，异步回调核对 bvid 后落位；
+    //   - 时长变化（durationchange/loadedmetadata/首次 play 唤醒）只重算百分比、不重新采集，
+    //     覆盖「章节数据先到、video metadata 后到」的时序（否则刻度全 0% 且不重算）。
+    const chapterSync = new ChapterSync({
+      pageHref: () => window.location.href,
+      totalSeconds: chapterTotalSeconds,
+      collectVideoMeta,
+      collectViewPoints,
+      readCache: readChapterCache,
+      writeCache: writeChapterCache,
+      publish: (marks) => {
+        ui.chapterMarks = marks
         syncFallbackMarksBox()
-        return
-      }
-      if (bvid !== chapterBvid) {
-        chapterBvid = bvid
-        chapterDone = false
-        chapterAttempts = 0
-        chapterOfficial = []
-        chapterAi = []
-        ui.chapterMarks = []
+      },
+      clearSummary: () => {
         ui.summarySegments = []
-      }
-      if (chapterDone) return
-      chapterAttempts += 1
-      const meta = await collectVideoMeta()
-      if (!meta || meta.bvid !== bvid || meta.cid === undefined) {
-        // 页面状态未就绪（罕见）：留待下一拍，超过十拍放弃（本视频无章节标记）。
-        if (chapterAttempts < 10) return
-        chapterDone = true
-        return
-      }
-      const [rawPoints, cached] = await Promise.all([
-        collectViewPoints(meta),
-        readChapterCache(meta.bvid, meta.cid),
-      ])
-      if (rawPoints === null && chapterAttempts < 5) return // 网络瞬时失败：稍后重试
-      chapterCid = meta.cid
-      chapterOfficial = parseViewPoints(rawPoints ?? [])
-      chapterAi = cached?.segments ?? []
-      chapterDone = true
-      applyChapterMarks()
-    }
+      },
+      log: (message) => console.info(message),
+    })
 
     // 总结生成成功（SummaryTab 镜像 ui.summarySegments）→ 缓存时间线 + 重上章节条。
     watch(
       () => ui.summarySegments,
-      (segments) => {
-        const bvid = chapterBvid ?? extractBvidFromUrl(window.location.href)
-        if (bvid === null || segments.length === 0 || chapterCid === undefined) return
-        if (extractBvidFromUrl(window.location.href) !== bvid) return
-        chapterAi = segments
-        void writeChapterCache(bvid, chapterCid, segments)
-        applyChapterMarks()
-      },
+      (segments) => chapterSync.onSummaryChanged(segments),
     )
 
     // ---------- 消息接线 ----------
@@ -628,15 +569,8 @@ export default defineContentScript({
         if (panel.masterEnabled) void syncPanelSession()
       }
       if (next && typeof next.chapterMarksEnabled === 'boolean') {
-        chaptersEnabled = next.chapterMarksEnabled
-        if (!chaptersEnabled) {
-          ui.chapterMarks = []
-          ui.summarySegments = []
-          syncFallbackMarksBox()
-        } else {
-          chapterDone = false // 重新开启：下一拍重跑采集（缓存请求免网络重复）。
-          void syncChapters()
-        }
+        // 关闭立即清空；重新开启重跑采集（缓存请求免网络重复）。
+        chapterSync.setEnabled(next.chapterMarksEnabled)
       }
     })
 
@@ -653,7 +587,7 @@ export default defineContentScript({
         placementState.mode !== 'none' &&
         !placementState.inlineConnected &&
         !placementState.dockConnected
-      return placementPending || (!chapterDone && chapterBvid !== null)
+      return placementPending || chapterSync.pending()
     }
 
     function updatePanelTime(): void {
@@ -671,7 +605,10 @@ export default defineContentScript({
       controller.requestRemesh()
       syncOverlay()
       void syncPanelSession()
-      void syncChapters()
+      void chapterSync.sync()
+      // 时长就绪/变化（durationchange/loadedmetadata/首次 play 都经站点循环唤醒）：
+      // 章节数据可能先到，这里按最新总时长重算刻度百分比（只算几何，不重新采集）。
+      chapterSync.refreshGeometry()
       placement.tick()
       nativeMarks.wake()
       nativeMarks.syncHoverVisibility()
@@ -746,7 +683,7 @@ export default defineContentScript({
       const initialSettings = await readAiSettings()
       panel.masterEnabled = initialSettings.panelEnabled
       panel.mode = initialSettings.mode
-      chaptersEnabled = initialSettings.chapterMarksEnabled
+      chapterSync.setEnabled(initialSettings.chapterMarksEnabled)
     } catch {
       // 读取失败保留默认 true（被动 UI 无惊扰），用户可在设置页切换。
     }
@@ -754,7 +691,7 @@ export default defineContentScript({
     syncOverlay()
     overlayGeometry.start()
     void syncPanelSession()
-    void syncChapters()
+    void chapterSync.sync()
 
     void controller.start()
     nativeMarks.start()
