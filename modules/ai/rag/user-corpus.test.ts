@@ -149,6 +149,9 @@ describe('addUserCorpusEntry', () => {
     expect(validateUserEntryText('某新词', [])).toBeNull()
     expect(validateUserEntryText('', [])).toBe('先填一个词或短语')
     expect(validateUserEntryText('恰饭', [])).toContain('内置词库')
+    // 与内置词库体检同一条形状规则：单字不是有效信号（不允许本地能加、合入 md 才暴露问题）。
+    expect(validateUserEntryText('美', [])).toContain('单字')
+    expect(validateUserEntryText('a'.repeat(MAX_ENTRY_LENGTH + 1), [])).toContain('太长')
   })
 
   it('并发添加串行化：两条都落库，不互相覆盖', async () => {
@@ -185,7 +188,7 @@ describe('addUserCorpusEntry', () => {
     await chrome.storage.local.set({ [USER_CORPUS_KEY]: almostFull })
 
     const results = await Promise.all(
-      ['甲', '乙', '丙', '丁', '戊'].map((text) => addUserCorpusEntry({ text, category: 'scripts' })),
+      ['甲组', '乙组', '丙组', '丁组', '戊组'].map((text) => addUserCorpusEntry({ text, category: 'scripts' })),
     )
     expect(results.filter((result) => result.ok)).toHaveLength(1)
     expect(await readUserCorpus()).toHaveLength(MAX_USER_ENTRIES)

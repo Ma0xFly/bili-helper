@@ -7,14 +7,19 @@
 // 词表会污染全库召回质量（泛义词误伤），所以运行时只写用户层，入库审核走导出的 md patch。
 
 import type { CorpusSignal } from './corpus'
-import { AD_SIGNAL_CORPUS, corpusFileMeta } from './corpus'
+import {
+  AD_SIGNAL_CORPUS,
+  CORPUS_TEXT_MAX_LENGTH,
+  corpusFileMeta,
+  corpusWordShapeIssue,
+} from './corpus'
 import { browser } from '../../shared/browser'
 
 export const USER_CORPUS_KEY = 'biliHelperUserCorpus'
 /** 用户层词条上限：防止无限增长拖慢每次检索的词表遍历与向量重算。 */
 export const MAX_USER_ENTRIES = 500
-/** 单词条长度上限：信号是短语，不是句子（超长说明用户贴了整段字幕）。 */
-export const MAX_ENTRY_LENGTH = 40
+/** 单词条长度上限：信号是短语，不是句子（超长说明用户贴了整段字幕）；与内置层共用同一常量。 */
+export const MAX_ENTRY_LENGTH = CORPUS_TEXT_MAX_LENGTH
 
 export interface UserCorpusEntry {
   text: string
@@ -189,13 +194,10 @@ export function validateUserEntryText(
   existing: readonly UserCorpusEntry[],
 ): string | null {
   const trimmed = normalizeEntryText(text)
-  if (trimmed === '') return '先填一个词或短语'
-  if (trimmed.length > MAX_ENTRY_LENGTH) return `太长了（最多 ${MAX_ENTRY_LENGTH} 字），信号应是短语而不是整句`
-  // md 词库用「词|N」表达权重、用「#」表达注释：这两个字符进了词条，导出的 patch 合入 md 时
-  // 会被解析器当权重覆盖或注释吞掉（本地能召回、入库却丢词，且双方都看不到报错）。
-  if (trimmed.includes('|')) return '不能包含「|」字符（词库用它分隔权重）'
-  if (trimmed.startsWith('#')) return '不能以「#」开头（词库把它当注释）'
-  if (/[\r\n]/.test(trimmed)) return '不能包含换行'
+  // 形状规则与内置词库体检同源（单字/超长/|/#/换行）：两层不各维护一套，否则用户层放行
+  // 的词可能在合入 md 时被解析器吞掉，内置层收的词也可能根本进不了用户层。
+  const shapeIssue = corpusWordShapeIssue(trimmed)
+  if (shapeIssue !== null) return shapeIssue
   if (builtinCorpusTexts().has(trimmed)) return '内置词库已经有这个词了'
   if (existing.some((entry) => entry.text === trimmed)) return '这个词已经在你的词库里了'
   if (existing.length >= MAX_USER_ENTRIES) return `词库已满（${MAX_USER_ENTRIES} 条），先删掉一些再加`

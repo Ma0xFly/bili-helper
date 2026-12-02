@@ -6,8 +6,11 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   AD_SIGNAL_CORPUS,
+  CORPUS_TEXT_MAX_LENGTH,
+  CORPUS_TEXT_MIN_LENGTH,
   corpusContentHash,
   corpusFileMeta,
+  corpusWordShapeIssue,
   parseCorpusLine,
   parseCorpusSource,
   parseCorpusSourceLocated,
@@ -80,6 +83,10 @@ const GENERIC_DENYLIST = ['美的', '石头', '理想', '小鹏', '网易', '腾
 /** CORPUS.md 审核清单第 3 条：已降权保留的歧义词，不能进泛词 denylist，但权重必须保持 1。 */
 const DOWNWEIGHTED_AMBIGUOUS = ['花火', '联合投稿']
 
+function metaForTest(): CorpusFileMeta {
+  return { category: 't', kind: 'brand', defaultWeight: 1 }
+}
+
 describe('语料体检', () => {
   it('构建期打包产物与磁盘词库一致（打包不漂移）', () => {
     expect(stripOrigin(auditAllFromDisk().located)).toEqual([...AD_SIGNAL_CORPUS])
@@ -112,11 +119,37 @@ describe('语料体检', () => {
     expect(duplicates).toEqual([])
   })
 
-  it('明显口语泛词/泛义单字词不得入库（denylist 命中报「文件:行号」）', () => {
+  it('明显口语泛词不得入库（denylist 命中报「文件:行号」）', () => {
     const hits = auditAllFromDisk()
       .located.filter((signal) => GENERIC_DENYLIST.includes(signal.text))
       .map((signal) => `${signal.text}（${signal.origin.file}:${signal.origin.line}）`)
     expect(hits).toEqual([])
+  })
+
+  it('单字词条不得入库：单字（如 美|3）能解析但必须被形状规则拦下（改坏必红）', () => {
+    // 体检层逐条过形状规则：谁把单字词条加进 md，这里就报「文件:行号」。
+    const hits = auditAllFromDisk()
+      .located.filter((signal) => corpusWordShapeIssue(signal.text) !== null)
+      .map(
+        (signal) =>
+          `${signal.text}（${signal.origin.file}:${signal.origin.line}）：${corpusWordShapeIssue(signal.text)}`,
+      )
+    expect(hits).toEqual([])
+    // 规则本身确实拦得住：解析器不拒绝单字，靠审核规则把「美|3」这种词条判红。
+    const [parsed] = parseCorpusSource('美|3\n', metaForTest())
+    expect(parsed?.text).toBe('美')
+    expect(corpusWordShapeIssue(parsed?.text ?? '')).toContain('单字')
+    // 边界：两字是合法下限，超长（与用户层同一个 40 字上限）被拒。
+    expect(corpusWordShapeIssue('美的')).toBeNull()
+    expect(corpusWordShapeIssue('词'.repeat(CORPUS_TEXT_MIN_LENGTH - 1))).toContain('单字')
+    expect(corpusWordShapeIssue('词'.repeat(CORPUS_TEXT_MAX_LENGTH + 1))).toContain('太长')
+  })
+
+  it('内置层与用户层共用同一条形状规则：内置词条全部能进用户层（规则不重叠、不各维护一套）', () => {
+    // 用户层校验（user-corpus.validateUserEntryText）与这里的体检都调 corpusWordShapeIssue：
+    // 若内置词条过不了用户层形状校验，说明两层规则出现分叉（用户层能加、md 层拒收，或反之）。
+    const offenders = AD_SIGNAL_CORPUS.filter((signal) => corpusWordShapeIssue(signal.text) !== null)
+    expect(offenders.map((signal) => signal.text)).toEqual([])
   })
 
   it('已降权的歧义词保留为 |1，不按泛词失败', () => {

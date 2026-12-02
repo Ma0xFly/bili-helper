@@ -39,6 +39,29 @@ export interface LocatedCorpusSignal extends CorpusSignal {
   origin: CorpusOrigin
 }
 
+/** 单词条长度下限：单字（如「美」）在非广告语境里几乎必然出现，不是有效信号。 */
+export const CORPUS_TEXT_MIN_LENGTH = 2
+/** 单词条长度上限：信号是短语而不是句子（与用户层 MAX_ENTRY_LENGTH 同口径）。 */
+export const CORPUS_TEXT_MAX_LENGTH = 40
+
+/**
+ * 词条形状规则（内置层审核与用户层校验共用同一条，避免两层各维护一套后漂移）：
+ * 返回 null = 合法；否则返回可直接展示给维护者/用户的原因。
+ * md 词库用「词|N」表达权重、用「#」表达注释，这两个字符进了词条会被解析器吞掉/误读。
+ */
+export function corpusWordShapeIssue(text: string): string | null {
+  const trimmed = text.trim()
+  if (trimmed === '') return '先填一个词或短语'
+  if (trimmed.length < CORPUS_TEXT_MIN_LENGTH) return '单字词不是有效信号（至少 2 个字），品牌/名词请补全'
+  if (trimmed.length > CORPUS_TEXT_MAX_LENGTH) {
+    return `太长了（最多 ${CORPUS_TEXT_MAX_LENGTH} 字），信号应是短语而不是整句`
+  }
+  if (trimmed.includes('|')) return '不能包含「|」字符（词库用它分隔权重）'
+  if (trimmed.startsWith('#')) return '不能以「#」开头（词库把它当注释）'
+  if (/[\r\n]/u.test(trimmed)) return '不能包含换行'
+  return null
+}
+
 /** 体检发现的脏行：既不是注释/空行，也解析不出合法词条。 */
 export interface CorpusLineIssue {
   origin: CorpusOrigin
