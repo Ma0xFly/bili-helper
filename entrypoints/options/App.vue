@@ -3,6 +3,8 @@
 // 向量端点折叠进「高级」（默认继承对话端点，绝大多数用户不需要展开）。
 // 连通性测试内联在对应端点卡片里（测试按钮贴着字段，就地出结果），不设独立体检区。
 // 运行模式不暴露 local/server/auto 术语：开关关=local，开关开=server，回退勾上=auto。
+// auto 的真实行为（ADR-0003）：只在回答开始输出前失败时回退本地；回答一旦开始输出，
+// 中途失败是终态，不重试也不换源——界面说明、面板错误提示与 backend/resolve.ts 注释三处同口径。
 // 端点读写只经 modules/settings 助手。其余分组（服务器独立页签/过滤/净化/布局/增强）仍为占位。
 
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
@@ -190,7 +192,7 @@ const endpointReady = computed(() => form.apiUrl.trim() !== '' && form.model.tri
 /** 运行模式的用户语言（界面不暴露 local/server/auto 术语）。 */
 const modeLabel = computed(() => {
   if (form.mode === 'local') return '浏览器直连'
-  return form.mode === 'auto' ? '服务器转发 · 失败回退' : '服务器转发'
+  return form.mode === 'auto' ? '服务器转发 · 开始前失败回退' : '服务器转发'
 })
 
 const settingHint = ref<Feedback | null>(null)
@@ -970,7 +972,7 @@ onMounted(loadFailures)
               总结 / 提问必须有对话端点；只配向量端点时去广告自动走「极速匹配」（纯检索定界，精度略低、零对话开销）。
             </p>
             <p v-if="!localEndpointsInUse" class="card-note">
-              当前全部请求走服务器转发，这里的端点不会被使用；开启「失败时回退」或关掉服务器开关即恢复直连。
+              当前全部请求走服务器转发，这里的端点不会被使用；开启「服务器失败时回退」或关掉服务器开关即恢复直连。
             </p>
             <div class="profile-draft">
               <div v-if="!creatingProfile" class="profile-draft-row">
@@ -1121,7 +1123,8 @@ onMounted(loadFailures)
                   <span class="switch-name">服务器失败时回退浏览器直连</span>
                   <span class="field-hint">
                     服务器不可用时自动改用上方端点继续工作（需要上方端点也配好）。
-                    回退只发生在请求还没出结果时——已经开始输出的回答不会中途换源。
+                    只在回答开始输出前回退：服务器连不上、鉴权或 HTTP 失败时会自动切到上方端点；
+                    回答一旦开始输出，中途失败就是终态——不会自动重试，也不会换源。
                   </span>
                 </span>
                 <span class="switch">
@@ -1511,7 +1514,7 @@ onMounted(loadFailures)
                 遇到没识别出来的广告，把它的关键词补在这里：保存即生效，下次识别自动重算语料向量。
               </template>
               <template v-else>
-                当前识别在服务器上做，补录的词条只在浏览器直连时生效（关掉服务器开关，或服务器失败回退时）；
+                当前识别在服务器上做，补录的词条只在浏览器直连时生效（关掉服务器开关，或服务器在回答开始前失败回退时）；
                 要让服务器也认识它，请用下面的「导出入库 patch」交给服务端词库合入。
               </template>
             </p>

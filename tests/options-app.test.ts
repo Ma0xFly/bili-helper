@@ -1417,3 +1417,17 @@ describe('配置方案（新建方案 / 应用）', () => {
     expect((await storedSettings()).apiUrl).toBe('https://new.example/v1')
   })
 })
+
+describe('auto 回退说明与 ADR-0003 真实行为一致', () => {
+  it('只在回答开始输出前回退；开始输出后失败是终态、不会自动重试', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { mode: 'auto', serverBaseUrl: 'https://srv.example' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const text = wrapper.find('.page[aria-label="连接"]').text()
+    expect(text).toContain('只在回答开始输出前回退')
+    expect(text).toContain('不会自动重试')
+  })
+})
