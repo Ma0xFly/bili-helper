@@ -42,6 +42,7 @@ describe('总结提示词', () => {
     expect(system).toContain('资料不足')
     expect(system).toContain('"summary"')
     expect(system).toContain('"segments"')
+    expect(system).toContain('"points"')
     expect(system).toContain('广告')
   })
 
@@ -174,7 +175,7 @@ describe('parseSummarizeResponse（先解析后退化）', () => {
     expect(result.segments[3]?.digest).toHaveLength(200)
   })
 
-  it('分段规则进提示词：按知识点分段、段长指引、覆盖衔接、digest 要求', () => {
+  it('分段规则进提示词：按知识点分段、段长指引、覆盖衔接、digest 与 points 要求', () => {
     const messages = buildSummaryMessages({ ...CONTEXT })
     const system = messages[0]?.content ?? ''
     expect(system).toContain('知识点/话题')
@@ -182,6 +183,62 @@ describe('parseSummarizeResponse（先解析后退化）', () => {
     expect(system).toContain('60 秒')
     expect(system).toContain('digest')
     expect(system).toContain('20–80 字')
+    expect(system).toContain('points')
+    expect(system).toContain('2–6 条')
+  })
+
+  it('段内要点 points：越界/坏类型丢弃，按时间升序、文本截 60 字；缺字段不给', () => {
+    const result = parseSummarizeResponse(
+      JSON.stringify({
+        summary: 's',
+        segments: [
+          {
+            start: 100,
+            end: 300,
+            label: '长段',
+            points: [
+              { start: 220, text: '第二条' },
+              { start: 120, text: '第一条' },
+              { start: 40, text: '段外丢弃' },
+              { start: 130, text: '   ' },
+              { start: 'x', text: '坏时间' },
+              { start: 140, text: '长'.repeat(80) },
+            ],
+          },
+          { start: 300, end: 360, label: '短段' },
+        ],
+      }),
+    )
+    const points = result.segments[0]?.points ?? []
+    expect(points.map((point) => point.start)).toEqual([120, 140, 220])
+    expect(points.map((point) => point.text)).toEqual(['第一条', '长'.repeat(60), '第二条'])
+    expect(result.segments[1]).toEqual({ start: 300, end: 360, label: '短段' })
+  })
+
+  it('段内要点上限 6 条，同时间同文本去重', () => {
+    const result = parseSummarizeResponse(
+      JSON.stringify({
+        summary: 's',
+        segments: [
+          {
+            start: 0,
+            end: 600,
+            label: '长段',
+            points: [
+              { start: 10, text: '重复' },
+              { start: 10, text: '重复' },
+              { start: 20, text: 'p2' },
+              { start: 30, text: 'p3' },
+              { start: 40, text: 'p4' },
+              { start: 50, text: 'p5' },
+              { start: 60, text: 'p6' },
+              { start: 70, text: 'p7' },
+            ],
+          },
+        ],
+      }),
+    )
+    expect(result.segments[0]?.points).toHaveLength(6)
   })
 })
 

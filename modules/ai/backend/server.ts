@@ -7,6 +7,7 @@ import { AiError, errorInfoFrom } from '../../shared/error'
 import type { AiErrorInfo, AiErrorKind } from '../../shared/error'
 import type { AiSettings } from '../../settings'
 import { isAbortError, mapNetworkError, mapResponseError } from '../llm/client'
+import { parseDigest, parsePoints } from '../prompts'
 import type {
   AiCapabilities,
   AiChatEvent,
@@ -62,10 +63,15 @@ function parseSummarizeResult(data: unknown): SummarizeResult {
   if (!Array.isArray(root.segments)) throw new AiError('parse', '总结响应缺少 segments 数组')
   const segments = root.segments.map((item, index) => {
     const segment = requireRecord(item, '总结响应 segment 条目形状不合法')
+    const start = asSeconds(segment.start)
+    const end = asSeconds(segment.end)
     return {
-      start: asSeconds(segment.start),
-      end: asSeconds(segment.end),
+      start,
+      end,
       label: typeof segment.label === 'string' && segment.label.trim() !== '' ? segment.label : `分段 ${index + 1}`,
+      // 服务器透传模型输出：digest / points 与本地解析同口径（旧版服务器没有这两个字段时自然省略）。
+      ...parseDigest(segment.digest),
+      ...parsePoints(segment.points, start, end),
     }
   })
   return { summary: root.summary, segments }

@@ -3,17 +3,18 @@
 // 全部纯函数、不碰 DOM 与 chrome API，可单测；SummaryTab/ChatTab 只消费这里的结果。
 
 import { buildChatMessages, formatTimecode } from './prompts'
-import type { AdSegment, AiContext, ChatMessage, SummarySegment } from './port'
+import type { AdSegment, AiContext, ChatMessage, SummaryPoint, SummarySegment } from './port'
 import type { AiErrorInfo } from '../shared/error'
 
 // ---------- 分段时间线 × 广告区间合并 ----------
 
-/** 分段时间线条目：按 start 排序；isAd 由与广告区间的重叠判定；digest 为每段小结（可选）。 */
+/** 分段时间线条目：按 start 排序；isAd 由与广告区间的重叠判定；digest 为每段小结、points 为段内要点（均可选）。 */
 export interface PanelSegment {
   start: number
   end: number
   label: string
   digest?: string
+  points?: SummaryPoint[]
   isAd: boolean
 }
 

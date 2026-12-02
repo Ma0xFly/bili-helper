@@ -310,6 +310,19 @@
   color: var(--bh-primary);
 }
 
+/* 长总结折叠：默认压到约 9 行，底部渐隐，点「展开全文」看完整正文 */
+.bh-summary-body.clamped .bh-markdown {
+  max-height: 216px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 72%, transparent);
+  mask-image: linear-gradient(180deg, #000 72%, transparent);
+}
+
+.bh-summary-toggle {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
 /* 小节头（视频分段） */
 .bh-sum-h {
   display: flex;
@@ -924,6 +937,10 @@
 .bh-btn-primary:focus-visible,
 .bh-btn-stop:focus-visible,
 .bh-seg-item:focus-visible,
+.bh-seg-toggle:focus-visible,
+.bh-point-time:focus-visible,
+.bh-summary-toggle:focus-visible,
+.bh-seg-all:focus-visible,
 .bh-btn-send:focus-visible,
 .bh-panel-collapse-btn:focus-visible,
 @media (prefers-reduced-motion: reduce) {
@@ -937,6 +954,9 @@
   }
   .bh-seg-item {
     animation: none;
+  }
+  .bh-chevron {
+    transition: none;
   }
   .bh-chip {
     transition: none;
@@ -1009,6 +1029,7 @@
 .bh-seg-brand {
   flex-shrink: 0;
   margin-left: 6px;
+  align-self: flex-start;
   padding: 1px 8px;
   border-radius: 999px;
   border: 1px solid var(--bh-glass-border);
@@ -1023,14 +1044,107 @@
   border-color: var(--bh-primary);
 }
 
-/* 分段 li：主体按钮占满，品牌词入库按钮贴右侧（同行不折行） */
+/* 分段 li：主行（跳播按钮 + 要点开关）在上，要点子列表/品牌词按钮在下 */
 .bh-seg-list li {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
 }
 
-.bh-seg-list li .bh-seg-item {
+.bh-seg-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.bh-seg-row .bh-seg-item {
   flex: 1;
   min-width: 0;
+}
+
+/* 段内要点开关（长段才有）：与主按钮同高的方形按钮 */
+.bh-seg-toggle {
+  flex-shrink: 0;
+  width: 32px;
+  border-radius: 12px;
+  border: 1px solid var(--bh-glass-border);
+  background: var(--bh-surface-glass-card);
+  color: var(--bh-text-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 8px var(--bh-shadow-card);
+}
+
+.bh-root[data-dark] .bh-seg-toggle {
+  border-color: var(--bh-glass-border-faint);
+}
+
+.bh-seg-toggle:hover {
+  color: var(--bh-primary);
+  border-color: var(--bh-primary);
+}
+
+.bh-chevron {
+  width: 7px;
+  height: 7px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 150ms ease, margin-top 150ms ease;
+}
+
+.bh-chevron.open {
+  margin-top: 3px;
+  transform: rotate(-135deg);
+}
+
+/* 段内要点（子段导航）：时间码 chip + 一句话要点 */
+.bh-seg-points {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bh-seg-points li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.bh-point-time {
+  flex-shrink: 0;
+  margin-top: 1px;
+  border: 0;
+  border-radius: 6px;
+  padding: 1px 6px;
+  background: var(--bh-purple-soft);
+  color: var(--bh-primary);
+  font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bh-point-time:hover {
+  color: var(--bh-primary-bright);
+}
+
+.bh-point-text {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--bh-text-secondary);
+  overflow-wrap: break-word;
+}
+
+.bh-seg-all {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
 }

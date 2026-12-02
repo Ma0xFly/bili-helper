@@ -84,6 +84,16 @@ export interface SummarySegment {
   label: string
   /** 本段小结（1–2 句，只依据该段时间范围内的资料）；旧缓存/旧输出可能没有。 */
   digest?: string
+  /** 段内要点（子段导航）：长段里可定位的关键节点，按时间升序、落在本段范围内；旧输出/短段可能没有。 */
+  points?: SummaryPoint[]
+}
+
+/** 段内要点：一句话 + 在视频里的出现时间，点击可跳播。 */
+export interface SummaryPoint {
+  /** 要点出现时间，秒。 */
+  start: number
+  /** 一句话要点（≤60 字，解析层截断）。 */
+  text: string
 }
 
 export interface SummarizeResult {

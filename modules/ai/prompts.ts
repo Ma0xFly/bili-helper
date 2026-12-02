@@ -4,7 +4,7 @@
 // 原始文本整体作为 summary、segments 为空，保证能力层永不因输出格式问题悬挂。
 
 import type { AiContext } from './port'
-import type { AdSegment, ChatInput, SummarizeInput, SummarizeResult, SummarySegment } from './port'
+import type { AdSegment, ChatInput, SummarizeInput, SummarizeResult, SummaryPoint, SummarySegment } from './port'
 import type { OpenAiChatMessage } from './llm/client'
 
 /** 时间码 mm:ss（提示词/溯源标注内部使用）；HH:MM:SS 只在 UI 层格式化。 */
@@ -18,7 +18,7 @@ export function formatTimecode(seconds: number): string {
 }
 
 // 输出协议在提示词里给模型展示一遍、解析时再校验一遍，两处共用同一条字符串避免漂移。
-const SUMMARY_SCHEMA_TEXT = '{"summary": "Markdown 文本：先一句话总结，再列核心要点（- 列表）", "segments": [{"start": 0, "end": 0, "label": "分章标题", "digest": "本段小结，1-2 句"}]}'
+const SUMMARY_SCHEMA_TEXT = '{"summary": "Markdown 文本：先一句话总结，再列核心要点（- 列表）", "segments": [{"start": 0, "end": 0, "label": "分章标题", "digest": "本段小结，1-2 句", "points": [{"start": 0, "text": "段内要点，不超过 40 字"}]}]}'
 
 const SUMMARY_SYSTEM_PROMPT = [
   '你是 B 站视频 AI 总结助手，擅长把学习向视频整理成可跳转、可复习的笔记。你的任务是根据给定的视频资料（字幕、弹幕）产出一份精炼的中文总结。',
@@ -36,10 +36,12 @@ const SUMMARY_SYSTEM_PROMPT = [
   '4. start 取该话题实际开始的时间戳，end 取该话题结束处（下一段 start 与本段 end 相邻或相同即可）。',
   '5. label：不超过 12 字的主题短语，具体可检索（如「二叉树的层序遍历」而不是「第二部分」）。',
   '6. digest：本段小结，1–2 句（共 20–80 字），只依据该段时间范围内的字幕；讲清本段讲了什么，关键概念、步骤、数字、结论要带上，让用户不点开就能决定要不要跳过去看。',
+  '7. points：段内要点（子段导航）。段长 ≥ 2 分钟时必须给 2–6 条，短段可给 0–2 条或省略；每条一句话（不超过 40 字），start 取该要点内容实际出现的时间戳，必须落在本段 [start, end) 内，按时间升序；要点要具体到能定位（概念/步骤/例子/结论），不要重复 digest 的原话。',
   '',
   '输出协议：只输出一个 JSON 对象（不要 Markdown 代码块，不要任何其他文字），字段如下：',
   SUMMARY_SCHEMA_TEXT,
   '- summary 用中文 Markdown；segments 按上述分段规则组织，start/end 对齐字幕时间戳（秒），无法可靠分段时返回空数组 []。',
+  '- points 只在能取出明确时间点时给；取不到时间就省略该字段，不要编造时间。',
 ].join('\n')
 
 const CHAT_SYSTEM_PROMPT = [
@@ -145,10 +147,39 @@ export function extractJson(text: string): unknown {
 }
 
 /** 每段小结：字符串 trim 后截到 200 字；缺/非字符串不给字段（旧输出兼容）。 */
-function parseDigest(value: unknown): { digest?: string } {
+export function parseDigest(value: unknown): { digest?: string } {
   if (typeof value !== 'string') return {}
   const digest = value.trim().slice(0, 200)
   return digest === '' ? {} : { digest }
+}
+
+const POINT_TEXT_MAX = 60
+const POINTS_PER_SEGMENT_MAX = 6
+
+/**
+ * 段内要点：只收 start 有限且落在本段 ±1s 内的条目（模型偶尔越界），text 截 60 字；
+ * 按时间升序、同时间同文本去重，最多 6 条。坏条目静默丢弃——要点是增强，不该拖垮整段。
+ */
+export function parsePoints(value: unknown, segmentStart: number, segmentEnd: number): { points?: SummaryPoint[] } {
+  if (!Array.isArray(value)) return {}
+  const points: SummaryPoint[] = []
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue
+    const record = item as Record<string, unknown>
+    const start = typeof record.start === 'number' ? record.start : NaN
+    if (!Number.isFinite(start) || start < segmentStart - 1 || start > segmentEnd + 1) continue
+    if (typeof record.text !== 'string') continue
+    const text = record.text.trim().slice(0, POINT_TEXT_MAX)
+    if (text === '') continue
+    points.push({ start: Math.max(segmentStart, Math.min(segmentEnd, start)), text })
+  }
+  points.sort((a, b) => a.start - b.start)
+  const unique = points.filter(
+    (point, index) =>
+      index === 0 || point.start !== points[index - 1]!.start || point.text !== points[index - 1]!.text,
+  )
+  if (unique.length === 0) return {}
+  return { points: unique.slice(0, POINTS_PER_SEGMENT_MAX) }
 }
 
 /** 总结输出「先解析后退化」：JSON 形状完整取其结构，否则原文整体作为 summary。 */
@@ -172,7 +203,13 @@ export function parseSummarizeResponse(raw: string): SummarizeResult {
     const end = typeof segment.end === 'number' ? segment.end : NaN
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue
     if (typeof segment.label !== 'string' || segment.label.trim() === '') continue
-    segments.push({ start, end, label: segment.label.trim(), ...parseDigest(segment.digest) })
+    segments.push({
+      start,
+      end,
+      label: segment.label.trim(),
+      ...parseDigest(segment.digest),
+      ...parsePoints(segment.points, start, end),
+    })
   }
   return { summary, segments }
 }

@@ -288,6 +288,72 @@ describe('SummaryTab（总结交互）', () => {
     expect(digests[0]!.text()).toBe('介绍背景与评测方法。')
   })
 
+  it('长总结默认折叠：超 500 字出现「展开全文」，点击切换 clamped；短文不出现开关', async () => {
+    panel.session = makeSession()
+    panelActions.summarize = vi.fn(async () => ({
+      summary: '长'.repeat(600),
+      segments: [],
+    }))
+    const wrapper = mount(SummaryTab)
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+
+    const body = wrapper.find('.bh-summary-body')
+    expect(body.classes()).toContain('clamped')
+    expect(wrapper.find('.bh-summary-toggle').text()).toBe('展开全文')
+    await wrapper.find('.bh-summary-toggle').trigger('click')
+    expect(body.classes()).not.toContain('clamped')
+    expect(wrapper.find('.bh-summary-toggle').text()).toBe('收起正文')
+
+    await wrapper.unmount()
+    panelActions.summarize = vi.fn(async () => ({ summary: '短总结', segments: [] }))
+    const short = mount(SummaryTab)
+    await short.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+    expect(short.find('.bh-summary-toggle').exists()).toBe(false)
+  })
+
+  it('段内要点（子段）：默认折叠，展开后按 mm:ss 渲染且 time chip 点击跳播；无要点段无开关', async () => {
+    panel.session = makeSession()
+    panelActions.summarize = vi.fn(async () => ({
+      summary: 's',
+      segments: [
+        {
+          start: 0,
+          end: 600,
+          label: '长段',
+          digest: '本段讲了三件事。',
+          points: [
+            { start: 65, text: '第一个要点' },
+            { start: 130, text: '第二个要点' },
+          ],
+        },
+        { start: 600, end: 700, label: '短段' },
+      ],
+    }))
+    const wrapper = mount(SummaryTab)
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+
+    // 默认折叠：要点列表不渲染；只有带要点的段有开关。
+    expect(wrapper.findAll('.bh-seg-points')).toHaveLength(0)
+    expect(wrapper.findAll('.bh-seg-toggle')).toHaveLength(1)
+    expect(wrapper.find('.bh-seg-all').text()).toBe('展开全部要点')
+
+    await wrapper.find('.bh-seg-toggle').trigger('click')
+    const points = wrapper.findAll('.bh-seg-points li')
+    expect(points).toHaveLength(2)
+    expect(points[0]!.text()).toContain('01:05')
+    expect(points[0]!.text()).toContain('第一个要点')
+    await points[1]!.find('.bh-point-time').trigger('click')
+    expect(panelActions.seek).toHaveBeenCalledWith(130)
+
+    // 全部展开 → 再点收起。
+    expect(wrapper.find('.bh-seg-all').text()).toBe('收起全部要点')
+    await wrapper.find('.bh-seg-all').trigger('click')
+    expect(wrapper.findAll('.bh-seg-points')).toHaveLength(0)
+  })
+
   it('AI 输出带危险 HTML：marked 渲染后经 dompurify 清洗', async () => {
     panel.session = makeSession()
     panelActions.summarize = vi.fn(async () => ({

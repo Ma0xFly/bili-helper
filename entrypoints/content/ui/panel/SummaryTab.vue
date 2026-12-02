@@ -42,6 +42,49 @@ const errorCopy = computed(() => (error.value ? panelErrorCopy(error.value) : nu
 
 const cleanedSummary = computed(() => (result.value ? renderMarkdown(result.value.summary) : ''))
 
+// ---------- 长文折叠与段内要点（子段）展开状态 ----------
+/** 正文超过该字数默认折叠（约一屏），避免知识类长视频的总结一屏全是字。 */
+const SUMMARY_LONG_CHARS = 500
+const summaryIsLong = computed(() => (result.value?.summary.length ?? 0) > SUMMARY_LONG_CHARS)
+const summaryOpen = ref(false)
+/** 段内要点按段索引记录展开态；生成新结果时清空（默认只看章节与小结）。 */
+const openPoints = ref<Set<number>>(new Set())
+const hasPoints = computed(() => segments.value.some((segment) => (segment.points?.length ?? 0) > 0))
+const allPointsOpen = computed(() =>
+  segments.value.every(
+    (segment, index) => (segment.points?.length ?? 0) === 0 || openPoints.value.has(index),
+  ),
+)
+
+function togglePoints(index: number): void {
+  const next = new Set(openPoints.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  openPoints.value = next
+}
+
+function toggleAllPoints(): void {
+  if (allPointsOpen.value) {
+    openPoints.value = new Set()
+    return
+  }
+  const all = new Set<number>()
+  segments.value.forEach((segment, index) => {
+    if ((segment.points?.length ?? 0) > 0) all.add(index)
+  })
+  openPoints.value = all
+}
+
+/** 要点时间码用 mm:ss（仅超长视频保留小时位），和分段标题的完整时间码区分。 */
+function pointTime(seconds: number): string {
+  const formatted = formatPanelTimestamp(seconds)
+  return formatted.startsWith('00:') ? formatted.slice(3) : formatted
+}
+
+function seekPoint(seconds: number): void {
+  panelActions.seek(seconds)
+}
+
 function isCurrent(segment: PanelSegment): boolean {
   return ui.currentTime >= segment.start && ui.currentTime < segment.end
 }
@@ -64,6 +107,8 @@ async function generate(): Promise<void> {
     const generated = await panelActions.summarize({ video, subtitles, danmaku, signal })
     if (signal.aborted) return
     result.value = generated
+    summaryOpen.value = false
+    openPoints.value = new Set()
     // 时间线镜像进共享状态：章节接线层监听它 → 持久化缓存 + 与官方看点合并上进度条。
     ui.summarySegments = generated.segments
     ownsGeneration = false
@@ -204,33 +249,74 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- 完成态：Markdown 正文 + 分段时间线 -->
+    <!-- 完成态：Markdown 正文（长文默认折叠） + 分段时间线（段内要点可展开） -->
     <template v-else-if="result">
       <div class="bh-card">
-        <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->
-        <div class="bh-markdown" v-html="cleanedSummary"></div>
+        <div class="bh-summary-body" :class="{ clamped: summaryIsLong && !summaryOpen }">
+          <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->
+          <div class="bh-markdown" v-html="cleanedSummary"></div>
+        </div>
+        <button
+          v-if="summaryIsLong"
+          type="button"
+          class="bh-link bh-summary-toggle"
+          :aria-expanded="summaryOpen"
+          @click="summaryOpen = !summaryOpen"
+        >
+          {{ summaryOpen ? '收起正文' : '展开全文' }}
+        </button>
       </div>
       <template v-if="segments.length > 0">
-        <h3 class="bh-sum-h">视频分段</h3>
+        <h3 class="bh-sum-h">
+          <span>视频分段</span>
+          <button v-if="hasPoints" type="button" class="bh-link bh-seg-all" @click="toggleAllPoints">
+            {{ allPointsOpen ? '收起全部要点' : '展开全部要点' }}
+          </button>
+        </h3>
         <ol class="bh-seg-list">
           <li v-for="(segment, index) in segments" :key="`${segment.start}-${index}`">
-            <button
-              type="button"
-              class="bh-seg-item"
-              :class="{ current: isCurrent(segment) }"
-              :style="{ animationDelay: `${Math.min(index * 40, 480)}ms` }"
-              :aria-label="`跳到 ${formatPanelTimestamp(segment.start)}：${segment.label}`"
-              @click="seekSegment(segment)"
-            >
-              <span class="bh-seg-time">{{ formatPanelTimestamp(segment.start) }}</span>
-              <span class="bh-seg-body">
-                <span class="bh-seg-label">
-                  {{ segment.isAd ? adSegmentLabel(segment.label, segment.end) : segment.label }}
+            <div class="bh-seg-row">
+              <button
+                type="button"
+                class="bh-seg-item"
+                :class="{ current: isCurrent(segment) }"
+                :style="{ animationDelay: `${Math.min(index * 40, 480)}ms` }"
+                :aria-label="`跳到 ${formatPanelTimestamp(segment.start)}：${segment.label}`"
+                @click="seekSegment(segment)"
+              >
+                <span class="bh-seg-time">{{ formatPanelTimestamp(segment.start) }}</span>
+                <span class="bh-seg-body">
+                  <span class="bh-seg-label">
+                    {{ segment.isAd ? adSegmentLabel(segment.label, segment.end) : segment.label }}
+                  </span>
+                  <span v-if="segment.digest" class="bh-seg-digest">{{ segment.digest }}</span>
                 </span>
-                <span v-if="segment.digest" class="bh-seg-digest">{{ segment.digest }}</span>
-              </span>
-              <span v-if="segment.isAd" class="bh-seg-ad">广告</span>
-            </button>
+                <span v-if="segment.isAd" class="bh-seg-ad">广告</span>
+              </button>
+              <button
+                v-if="(segment.points?.length ?? 0) > 0"
+                type="button"
+                class="bh-seg-toggle"
+                :aria-expanded="openPoints.has(index)"
+                :aria-label="`${openPoints.has(index) ? '收起' : '展开'}「${segment.label}」的 ${segment.points?.length ?? 0} 条要点`"
+                @click="togglePoints(index)"
+              >
+                <span class="bh-chevron" :class="{ open: openPoints.has(index) }" aria-hidden="true" />
+              </button>
+            </div>
+            <ul v-if="openPoints.has(index) && (segment.points?.length ?? 0) > 0" class="bh-seg-points">
+              <li v-for="point in segment.points ?? []" :key="`${point.start}-${point.text}`">
+                <button
+                  type="button"
+                  class="bh-point-time"
+                  :aria-label="`跳到 ${formatPanelTimestamp(point.start)}`"
+                  @click="seekPoint(point.start)"
+                >
+                  {{ pointTime(point.start) }}
+                </button>
+                <span class="bh-point-text">{{ point.text }}</span>
+              </li>
+            </ul>
             <button
               v-if="segment.isAd && brandWordFor(segment) !== ''"
               type="button"

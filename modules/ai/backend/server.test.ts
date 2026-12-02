@@ -78,8 +78,46 @@ describe('server detectAds / summarize（转发契约）', () => {
     expect(fetchCall(fetchMock).url).toBe('https://srv.example/ai/summary')
   })
 
-  it('serverToken 为空时不发送 Authorization 头', async () => {
+  it('summarize 透传 digest 与 points（与本地解析同口径）', async () => {
     const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        summary: '服务器总结',
+        segments: [
+          {
+            start: 0,
+            end: 300,
+            label: '长段',
+            digest: '本段小结',
+            points: [
+              { start: 120, text: '第二条' },
+              { start: 60, text: '第一条' },
+              { start: 999, text: '越界丢弃' },
+            ],
+          },
+        ],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await createServerBackend(settingsOf({})).summarize({
+      video: CONTEXT.video,
+      subtitles: CONTEXT.subtitles,
+      danmaku: CONTEXT.danmaku,
+    })
+    expect(result.segments).toEqual([
+      {
+        start: 0,
+        end: 300,
+        label: '长段',
+        digest: '本段小结',
+        points: [
+          { start: 60, text: '第一条' },
+          { start: 120, text: '第二条' },
+        ],
+      },
+    ])
+  })
+
+  it('serverToken 为空时不发送 Authorization 头', async () => {    const fetchMock = vi.fn(async () =>
       jsonResponse({ ads: [], source: 'none' }),
     )
     vi.stubGlobal('fetch', fetchMock)
