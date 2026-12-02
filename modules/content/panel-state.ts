@@ -4,6 +4,7 @@
 
 import { reactive } from 'vue'
 import type { AiContext, ChatHandlers, ChatInput, SummarizeInput, SummarizeResult } from '../ai/port'
+import type { AiMode } from '../settings'
 
 /** 当前视频的采集会话：bvid 是 SPA 换视频的比对键（变化即面板状态复位）。 */
 export interface PanelSession {
@@ -29,6 +30,8 @@ export interface PanelActions {
 export const panel = reactive({
   /** 设置页总开关 panelEnabled（storage.onChanged 同步过来）。 */
   masterEnabled: true,
+  /** 当前运行模式（storage.onChanged 同步）：面板错误文案据此区分 auto 回退口径（ADR-0003）。 */
+  mode: 'local' as AiMode,
   /** popup「总结面板」页内快开关（本页内生效，不持久化）。 */
   pageEnabled: true,
   /** 全屏态：全屏时面板隐藏（提示条/标记不受影响）。 */

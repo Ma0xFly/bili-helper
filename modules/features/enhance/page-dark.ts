@@ -6,14 +6,16 @@
 // 行为细则：
 //   - 浏览器深色 → 写 theme_style=dark（一年期）；浏览器浅色 → 只在我们写过的情况下清除
 //     （用户自己在 B 站开的官方深色是ta的明确选择，不代擦）。「是不是我们写的」用
-//     chrome.storage.session 的标记位记忆（会话级、跨标签页、不落用户站内存储）。
+//     browser.storage.session 的标记位记忆（会话级、跨标签页、不落用户站内存储）。
 //   - 浏览器主题在页面开着的时候翻转：写完 cookie 后整页刷新一次让官方主题生效
 //     （SSR/首屏按 cookie 出样式，外部写 cookie 不会触发现有页面的活重绘）。
 //     刷新只在页面可见、且距上次刷新 ≥60s 时执行，后台标签交给下次导航。
 //   - stop()：停听停写；cookie 保持现状（用户可见的站级状态，插件关掉不该偷偷改回）。
 
+import { browser } from '../../shared/browser'
+
 export const OFFICIAL_THEME_COOKIE = 'theme_style'
-/** 「深色 cookie 是我们写的」标记（chrome.storage.session，会话级）。 */
+/** 「深色 cookie 是我们写的」标记（browser.storage.session，会话级）。 */
 export const OWN_COOKIE_MARKER_KEY = 'biliHelperPageDarkOwnCookie'
 /** 运行中主题翻转触发的整页刷新，两次之间最小间隔。 */
 export const RELOAD_MIN_INTERVAL_MS = 60_000
@@ -32,7 +34,7 @@ export interface PageDarkRuntimeOptions {
   readOfficial?: () => 'dark' | 'light'
   /** 官方开关位写入；默认写/删 document.cookie 的 theme_style（.bilibili.com 一年期）。 */
   writeOfficial?: (dark: boolean) => void
-  /** 「cookie 是我们写的」标记读取/写入/清除；默认走 chrome.storage.session。 */
+  /** 「cookie 是我们写的」标记读取/写入/清除；默认走 browser.storage.session。 */
   readOwnMarker?: () => Promise<boolean>
   writeOwnMarker?: (value: boolean) => Promise<void>
   /** 整页刷新（默认 location.reload）；测试注入观察。 */
@@ -120,14 +122,14 @@ function defaultWriteCookie(doc: Document): (dark: boolean) => void {
 }
 
 function defaultReadMarker(): Promise<boolean> {
-  return chrome.storage.session
+  return browser.storage.session
     .get(OWN_COOKIE_MARKER_KEY)
     .then((result) => (result as Record<string, unknown>)[OWN_COOKIE_MARKER_KEY] === true)
     .catch(() => false)
 }
 
 function defaultWriteMarker(value: boolean): Promise<void> {
-  return chrome.storage.session
+  return browser.storage.session
     .set(value ? { [OWN_COOKIE_MARKER_KEY]: true } : { [OWN_COOKIE_MARKER_KEY]: false })
     .catch(() => undefined)
 }

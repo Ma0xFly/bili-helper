@@ -222,3 +222,33 @@ describe('错误文案：http 无状态码与 parse 具体原因', () => {
     expect(copy.hint).toContain('诊断记录')
   })
 })
+
+describe('panelErrorCopy：auto 运行模式失败口径（ADR-0003）', () => {
+  it('流开始前失败：提示已自动回退到本地直连（本地也失败才会看到错误卡）', () => {
+    const copy = panelErrorCopy(
+      { kind: 'network', message: '服务器流式响应在传输中中断' },
+      { mode: 'auto', streamStarted: false },
+    )
+    expect(copy.hint).toContain('已自动回退到浏览器直连')
+    expect(copy.hint).not.toContain('不会自动重试')
+  })
+
+  it('流已开始失败：提示这是终态、不会自动重试或换源', () => {
+    const copy = panelErrorCopy(
+      { kind: 'network', message: '服务器流式响应在传输中中断' },
+      { mode: 'auto', streamStarted: true },
+    )
+    expect(copy.hint).toContain('不会自动重试')
+    expect(copy.hint).toContain('流已开始')
+    expect(copy.hint).not.toContain('已自动回退')
+  })
+
+  it('local / server 模式与不传上下文时保持原文案（auto 口径不扩散）', () => {
+    const info = { kind: 'network' as const, message: 'x' }
+    const base = panelErrorCopy(info)
+    expect(panelErrorCopy(info, { mode: 'local' })).toEqual(base)
+    expect(panelErrorCopy(info, { mode: 'server' })).toEqual(base)
+    expect(base.hint).not.toContain('自动回退')
+    expect(base.hint).not.toContain('不会自动重试')
+  })
+})

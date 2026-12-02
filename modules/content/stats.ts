@@ -3,6 +3,7 @@
 
 import { accumulateDailyStats, todayString } from './logic'
 import type { DailyStats } from './logic'
+import { browser } from '../shared/browser'
 
 const STATS_STORAGE_KEY = 'biliHelperAdSkipStats'
 
@@ -18,7 +19,7 @@ function isDailyStats(value: unknown): value is DailyStats {
 
 export async function readDailyStats(): Promise<DailyStats | null> {
   try {
-    const result = await chrome.storage.local.get(STATS_STORAGE_KEY)
+    const result = await browser.storage.local.get(STATS_STORAGE_KEY)
     const value = result[STATS_STORAGE_KEY]
     return isDailyStats(value) ? value : null
   } catch {
@@ -38,7 +39,7 @@ export function recordSkipped(
     try {
       const previous = await readDailyStats()
       const next = accumulateDailyStats(previous, todayString(), segmentKey, savedSeconds)
-      await chrome.storage.local.set({ [STATS_STORAGE_KEY]: next })
+      await browser.storage.local.set({ [STATS_STORAGE_KEY]: next })
       return next.savedSeconds
     } catch {
       return null

@@ -1,7 +1,8 @@
-// settings 单一来源：AI 配置只存 chrome.storage.sync 的 aiAssistantSettings 键，
+// settings 单一来源：AI 配置只存 browser.storage.sync 的 aiAssistantSettings 键，
 // 唯一读写走 readAiSettings()/writeAiSettings()；其他层禁止直接 storage.get 该键自造形状。
 
 import type { ApiFormat } from '../ai/llm/client'
+import { browser } from '../shared/browser'
 
 export type { ApiFormat }
 
@@ -130,16 +131,25 @@ function normalizeSettings(raw: unknown): AiSettings {
 }
 
 export async function readAiSettings(): Promise<AiSettings> {
-  // 对象形入参让 chrome.storage 在键缺失时回填默认值，缺失字段再经 normalizeSettings 收敛。
-  const result = await chrome.storage.sync.get({ [STORAGE_KEY]: DEFAULT_SETTINGS })
+  // 对象形入参让 browser.storage 在键缺失时回填默认值，缺失字段再经 normalizeSettings 收敛。
+  const result = await browser.storage.sync.get({ [STORAGE_KEY]: DEFAULT_SETTINGS })
   return normalizeSettings(result[STORAGE_KEY])
 }
 
+// 写链：读-合并-写必须整体串行。设置页、配置方案应用、备份导入都经这一个入口，
+// 两个写者并发时后一个必须看到前一个的结果，否则各自基于旧快照合并、互相覆盖字段。
+let writeChain: Promise<unknown> = Promise.resolve()
+
 export async function writeAiSettings(partial: Partial<AiSettings>): Promise<AiSettings> {
-  const current = await readAiSettings()
-  const next = normalizeSettings({ ...current, ...partial })
-  await chrome.storage.sync.set({ [STORAGE_KEY]: next })
-  return next
+  const run = async (): Promise<AiSettings> => {
+    const current = await readAiSettings()
+    const next = normalizeSettings({ ...current, ...partial })
+    await browser.storage.sync.set({ [STORAGE_KEY]: next })
+    return next
+  }
+  const chained = writeChain.then(run, run)
+  writeChain = chained.catch(() => undefined)
+  return chained
 }
 
 // 逐字段继承：向量侧字段 trim 后仍为空才回落对话侧，非空时返回 trim 后的值，

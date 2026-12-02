@@ -5,6 +5,7 @@
 // SPA 首页 ⇄ 视频页的启停由管理器的导航节拍与配置订阅共同驱动。
 
 import { defineContentScript } from 'wxt/utils/define-content-script'
+import { browser } from 'wxt/browser'
 import { FEATURE_IDS, FEATURE_STORAGE_KEY, readFeatureConfigs } from '../modules/features/config'
 import type { FeatureConfigMap } from '../modules/features/config'
 import { FeatureManager } from '../modules/features/manager'
@@ -57,7 +58,7 @@ export default defineContentScript({
     ): void => {
       if (area === 'local' && FEATURE_STORAGE_KEY in changes) void broadcastConfigs()
     }
-    chrome.storage.onChanged.addListener(onStorageChanged)
+    browser.storage.onChanged.addListener(onStorageChanged)
 
     const manager = new FeatureManager({
       readConfigs: readFeatureConfigs,
@@ -71,8 +72,8 @@ export default defineContentScript({
         ): void => {
           if (area === 'local' && FEATURE_STORAGE_KEY in changes) listener()
         }
-        chrome.storage.onChanged.addListener(onChange)
-        return () => chrome.storage.onChanged.removeListener(onChange)
+        browser.storage.onChanged.addListener(onChange)
+        return () => browser.storage.onChanged.removeListener(onChange)
       },
     })
     // 功能运行时注册：广告视频 / 推广视频（首页，DOM 移除 + 日统计）、
@@ -83,7 +84,7 @@ export default defineContentScript({
     manager.register('steplessVideoRate', () => createSteplessRateRuntime())
     manager.register('pageDarkFollow', () => createPageDarkRuntime())
 
-    // 主世界拦截明细回传（videoFilter 命中）→ 隔离侧落库（主世界没有 chrome.storage）。
+    // 主世界拦截明细回传（videoFilter 命中）→ 隔离侧落库（主世界没有 browser.storage）。
     onFilterLogEvent(window, (entry) => appendFilterLogEntries([entry]))
 
     await manager.start()

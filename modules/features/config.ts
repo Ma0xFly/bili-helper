@@ -6,6 +6,8 @@
 // 写失败必须上抛——静默成功会让界面报「已保存」而实际什么都没存下。
 // 全部功能默认关闭。历史存储里可能残留已移除功能的键：读侧只认注册表，残留被自然忽略。
 
+import { browser } from '../shared/browser'
+
 export type FeatureGroupId = 'filter' | 'enhance'
 export type FeatureAppliesTo = '首页' | '视频页' | '热门' | '搜索'
 
@@ -288,12 +290,12 @@ async function withTimeout<T>(step: Promise<T>): Promise<T> {
 
 /** 读全部功能配置：缺失功能回默认值且不写回存储。 */
 export async function readFeatureConfigs(): Promise<FeatureConfigMap> {
-  const result = await withTimeout(chrome.storage.local.get(FEATURE_STORAGE_KEY))
+  const result = await withTimeout(browser.storage.local.get(FEATURE_STORAGE_KEY))
   return normalizeFeatureMap((result as Record<string, unknown>)[FEATURE_STORAGE_KEY])
 }
 
 export async function readFeatureConfig<K extends FeatureId>(id: K): Promise<FeatureEntry<K>> {
-  const result = await withTimeout(chrome.storage.local.get(FEATURE_STORAGE_KEY))
+  const result = await withTimeout(browser.storage.local.get(FEATURE_STORAGE_KEY))
   const raw = (result as Record<string, unknown>)[FEATURE_STORAGE_KEY]
   const map = normalizeFeatureMap(raw)
   return map[id]
@@ -307,7 +309,7 @@ export async function writeFeatureConfig<K extends FeatureId>(
   patch: Partial<FeatureConfigShapes[K]> & { enabled?: boolean },
 ): Promise<FeatureEntry<K>> {
   const run = async (): Promise<FeatureEntry<K>> => {
-    const result = await withTimeout(chrome.storage.local.get(FEATURE_STORAGE_KEY))
+    const result = await withTimeout(browser.storage.local.get(FEATURE_STORAGE_KEY))
     const raw = asRecord((result as Record<string, unknown>)[FEATURE_STORAGE_KEY])
     const current = normalizeFeatureEntry(id, raw[id])
     const nextConfig = { ...current.config, ...patch }
@@ -316,7 +318,7 @@ export async function writeFeatureConfig<K extends FeatureId>(
       enabled: patch.enabled === undefined ? current.enabled : patch.enabled === true,
     }
     await withTimeout(
-      chrome.storage.local.set({
+      browser.storage.local.set({
         [FEATURE_STORAGE_KEY]: { ...raw, [id]: { config: next.config, enabled: next.enabled } },
       }),
     )
@@ -345,7 +347,7 @@ function todayKey(now = new Date()): string {
 
 /** 读日统计：跨日条目在读取时归零并写回（沿用旧产物的读取时重置语义）。 */
 export async function readFeatureStats(): Promise<Partial<Record<FeatureId, FeatureStatEntry>>> {
-  const result = await withTimeout(chrome.storage.local.get(FEATURE_STATS_STORAGE_KEY))
+  const result = await withTimeout(browser.storage.local.get(FEATURE_STATS_STORAGE_KEY))
   const raw = asRecord((result as Record<string, unknown>)[FEATURE_STATS_STORAGE_KEY])
   const today = todayKey()
   const out: Partial<Record<FeatureId, FeatureStatEntry>> = {}
@@ -365,7 +367,7 @@ export async function readFeatureStats(): Promise<Partial<Record<FeatureId, Feat
   }
   if (dirty) {
     try {
-      await withTimeout(chrome.storage.local.set({ [FEATURE_STATS_STORAGE_KEY]: raw }))
+      await withTimeout(browser.storage.local.set({ [FEATURE_STATS_STORAGE_KEY]: raw }))
     } catch {
       // 归零写回失败不阻塞读取（下次读取会再次尝试）。
     }
@@ -377,7 +379,7 @@ export async function readFeatureStats(): Promise<Partial<Record<FeatureId, Feat
 export async function bumpFeatureStat(id: FeatureId, by = 1, now = new Date()): Promise<number> {
   const increment = Math.max(1, Math.round(by))
   const run = async (): Promise<number> => {
-    const result = await withTimeout(chrome.storage.local.get(FEATURE_STATS_STORAGE_KEY))
+    const result = await withTimeout(browser.storage.local.get(FEATURE_STATS_STORAGE_KEY))
     const raw = asRecord((result as Record<string, unknown>)[FEATURE_STATS_STORAGE_KEY])
     const today = todayKey(now)
     const entry = asRecord(raw[id])
@@ -385,7 +387,7 @@ export async function bumpFeatureStat(id: FeatureId, by = 1, now = new Date()): 
       typeof entry.statsDate === 'string' && entry.statsDate === today ? (asInt(entry.totalBlocked, 0) ?? 0) : 0
     const next = { statsDate: today, totalBlocked: current + increment }
     await withTimeout(
-      chrome.storage.local.set({ [FEATURE_STATS_STORAGE_KEY]: { ...raw, [id]: next } }),
+      browser.storage.local.set({ [FEATURE_STATS_STORAGE_KEY]: { ...raw, [id]: next } }),
     )
     return next.totalBlocked
   }
@@ -396,5 +398,5 @@ export async function bumpFeatureStat(id: FeatureId, by = 1, now = new Date()): 
 
 /** 清空功能配置与统计（测试/排障用）。 */
 export async function clearFeatureStorage(): Promise<void> {
-  await chrome.storage.local.remove([FEATURE_STORAGE_KEY, FEATURE_STATS_STORAGE_KEY])
+  await browser.storage.local.remove([FEATURE_STORAGE_KEY, FEATURE_STATS_STORAGE_KEY])
 }

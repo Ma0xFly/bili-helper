@@ -1,6 +1,6 @@
 // 后端分派唯一入口：settings.mode ∈ {local, server, auto} 是后端选择的唯一事实来源。
-// auto = 先 server、失败回退 local（chat 只在流开始前回退——server 流开始后失败已由
-// end{error} 收束，回退会造成事件流混合）。调用方只拿 AiCapabilities，永不感知后端。
+// auto = 先 server；只在流开始前失败时回退 local——流已开始后的失败是终态，不重试、不换源
+// （回退会造出第二条事件流）。调用方只拿 AiCapabilities，永不感知后端。
 
 import type { AiSettings } from '../../settings'
 import type { AiCapabilities, AiChatEvent, ChatHandlers } from '../port'

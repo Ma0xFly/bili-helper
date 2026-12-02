@@ -1,7 +1,7 @@
 // server 适配器：按既定契约把能力转发到自建服务（POST {serverBaseUrl}/ai/{ad-detection|summary|chat}），
 // 请求体携带端口形状的原始 context；serverToken 非空时统一加 Authorization: Bearer。
-// chat 先转发服务端的同构 SSE 三事件：流开始前失败直接 reject（auto 模式据此回退 local），
-// 流开始后的任何失败以 end{error} 收束，保证终止性。
+// chat 先转发服务端的同构 SSE 三事件：流开始前失败直接 reject（auto 模式据此回退 local）；
+// 流一旦开始输出，中途失败以 end{error} 收束——终态，auto 不重试、不换源，保证终止性。
 
 import { AiError, errorInfoFrom } from '../../shared/error'
 import type { AiErrorInfo, AiErrorKind } from '../../shared/error'

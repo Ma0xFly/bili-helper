@@ -8,6 +8,7 @@ import {
   type AiSettings,
 } from './index'
 import type { ApiFormat } from '../ai/llm/client'
+import { browser } from '../shared/browser'
 
 export const PROFILES_STORAGE_KEY = 'aiAssistantProfiles'
 /** 上限：整份列表是 sync 存储里的单个键（单键 8KB 配额），10 套绰绰有余。 */
@@ -82,7 +83,7 @@ export function profileSettingsOf(settings: AiSettings): AiProfileSettings {
 /** 读回方案列表：坏形状逐条丢弃，整体损坏视为空列表（方案坏了不该拖垮设置页）。 */
 export async function readAiProfiles(): Promise<AiProfile[]> {
   try {
-    const result = await chrome.storage.sync.get(PROFILES_STORAGE_KEY)
+    const result = await browser.storage.sync.get(PROFILES_STORAGE_KEY)
     const raw = result[PROFILES_STORAGE_KEY]
     if (!Array.isArray(raw)) return []
     const profiles: AiProfile[] = []
@@ -141,14 +142,14 @@ export async function saveProfileFromCurrent(
     ? profiles.map((item) => (item.id === profile.id ? profile : item))
     : [...profiles, profile]
   const trimmed = next.length > PROFILE_LIMIT ? next.slice(next.length - PROFILE_LIMIT) : next
-  await chrome.storage.sync.set({ [PROFILES_STORAGE_KEY]: trimmed })
+  await browser.storage.sync.set({ [PROFILES_STORAGE_KEY]: trimmed })
   return trimmed
 }
 
 export async function deleteProfile(id: string): Promise<AiProfile[]> {
   const profiles = await readAiProfiles()
   const next = profiles.filter((profile) => profile.id !== id)
-  await chrome.storage.sync.set({ [PROFILES_STORAGE_KEY]: next })
+  await browser.storage.sync.set({ [PROFILES_STORAGE_KEY]: next })
   return next
 }
 

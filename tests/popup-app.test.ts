@@ -12,6 +12,9 @@ import {
 
 vi.mock('wxt/browser', () => ({
   browser: {
+    // 模块层经 modules/shared/browser 也拿到这个 mock：storage 指向 tests/setup.ts
+    // 注入的同一份 chrome.storage 替身，保证 popup 读功能统计走既有 mock 语义。
+    storage: (globalThis as unknown as { chrome: { storage: unknown } }).chrome.storage,
     runtime: {
       sendMessage: vi.fn(),
       openOptionsPage: vi.fn(async () => {}),
