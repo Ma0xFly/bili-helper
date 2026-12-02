@@ -10,12 +10,47 @@ import { describe, expect, it } from 'vitest'
 import {
   classifyEnvironment,
   computeExtensionId,
+  findMissingManifestFiles,
   judgeConsole,
   judgePanel,
   judgeStorageToggle,
   judgeVideoInjection,
   parseAgentJson,
 } from '../scripts/smoke-assertions.mjs'
+
+describe('findMissingManifestFiles：打包产物缺文件要按断言失败报，不冒充环境问题', () => {
+  const manifest = {
+    background: { service_worker: 'background.js' },
+    action: { default_popup: 'popup.html' },
+    options_ui: { page: 'options.html' },
+    icons: { 16: 'icon/16.png' },
+    content_scripts: [{ js: ['content-scripts/content.js'], css: ['content-scripts/content.css'] }],
+    web_accessible_resources: [{ resources: ['content-scripts/content.css'], matches: [] }],
+  }
+
+  it('manifest 引用到的文件全部存在 → 无缺失', () => {
+    expect(findMissingManifestFiles(manifest, () => true)).toEqual([])
+  })
+
+  it('缺 options.html：报告出来（冒烟先于浏览器启动就拦住坏产物）', () => {
+    expect(findMissingManifestFiles(manifest, (file) => file !== 'options.html')).toEqual([
+      'options.html',
+    ])
+  })
+
+  it('缺背景脚本 / 图标 / 内容脚本：全部列出且去重', () => {
+    const missing = findMissingManifestFiles(
+      manifest,
+      (file) => !['background.js', 'icon/16.png', 'content-scripts/content.css'].includes(file),
+    )
+    expect(missing).toEqual(['background.js', 'icon/16.png', 'content-scripts/content.css'])
+  })
+
+  it('字段缺失/类型异常时不炸（坏 manifest 是构建问题，不是脚本崩溃）', () => {
+    expect(findMissingManifestFiles({}, () => false)).toEqual([])
+    expect(findMissingManifestFiles({ content_scripts: [null, { js: 'not-an-array' }] }, () => false)).toEqual([])
+  })
+})
 
 describe('computeExtensionId', () => {
   it('按 Chrome 未打包扩展规则：sha256(绝对路径) 前 32 位 hex，每位 0-f 映射到 a-p', () => {

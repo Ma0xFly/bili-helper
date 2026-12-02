@@ -64,6 +64,10 @@ export interface EnvironmentVerdict {
 }
 
 export function computeExtensionId(absolutePath: string): string
+export function findMissingManifestFiles(
+  manifest: Record<string, unknown>,
+  fileExists: (relativePath: string) => boolean,
+): string[]
 export function parseAgentJson(stdout: string): unknown
 export function judgeVideoInjection(evidence: InjectionEvidence): InjectionVerdict
 export function judgeConsole(

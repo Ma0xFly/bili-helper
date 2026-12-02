@@ -63,6 +63,49 @@ export function parseAgentJson(stdout) {
 }
 
 /**
+ * 打包产物完整性：manifest 显式引用的文件都必须存在。
+ * 坏产物（例如构建中断导致 options.html 丢失）会让 Chrome 直接加载扩展失败，
+ * 在浏览器侧只会表现为「打不开页面」——那会被误报成环境不可用；先于浏览器检查才能
+ * 报成产品/构建问题（断言失败）。
+ * @param {object} manifest 已解析的 manifest.json
+ * @param {(relativePath: string) => boolean} fileExists 相对扩展目录的判断
+ * @returns {string[]} 缺失文件（按发现顺序去重）
+ */
+export function findMissingManifestFiles(manifest, fileExists) {
+  const missing = []
+  const seen = new Set()
+  const add = (file) => {
+    if (typeof file !== 'string' || file === '') return
+    if (seen.has(file)) return
+    seen.add(file)
+    if (!fileExists(file)) missing.push(file)
+  }
+  const record = manifest && typeof manifest === 'object' ? manifest : {}
+  const background = record.background
+  if (background && typeof background === 'object') add(background.service_worker)
+  const action = record.action
+  if (action && typeof action === 'object') add(action.default_popup)
+  const optionsUi = record.options_ui
+  if (optionsUi && typeof optionsUi === 'object') add(optionsUi.page)
+  const icons = record.icons
+  if (icons && typeof icons === 'object') for (const file of Object.values(icons)) add(file)
+  if (Array.isArray(record.content_scripts)) {
+    for (const entry of record.content_scripts) {
+      if (!entry || typeof entry !== 'object') continue
+      for (const file of Array.isArray(entry.js) ? entry.js : []) add(file)
+      for (const file of Array.isArray(entry.css) ? entry.css : []) add(file)
+    }
+  }
+  if (Array.isArray(record.web_accessible_resources)) {
+    for (const entry of record.web_accessible_resources) {
+      if (!entry || typeof entry !== 'object') continue
+      for (const file of Array.isArray(entry.resources) ? entry.resources : []) add(file)
+    }
+  }
+  return missing
+}
+
+/**
  * 视频页内容脚本注入判定。证据字段：
  * - anchor：WXT 影子宿主自定义元素（bili-helper-anchor / bili-helper-panel-anchor）是否存在；
  * - nativeMarks：原生进度条内 `.bhx-marks` 是否出现；
