@@ -2,10 +2,13 @@
 // options 页 AI 助手组的组件级回归：字段回填、运行模式的开关化表达（开关关=local、
 // 开=server、回退勾上=auto）、向量端点默认折叠、保存写 storage 完整表单值。
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../entrypoints/options/App.vue'
 import { AD_SIGNAL_CORPUS } from '../modules/ai/rag/corpus'
 import { readUserCorpus } from '../modules/ai/rag/user-corpus'
+import { AD_FEEDBACK_STORAGE_KEY } from '../modules/content/ad-feedback'
+import { resetPlayerApiCache } from '../modules/video/collectors'
+import { resetWbiKeyCache } from '../modules/video/wbi'
 import type { AiSettings } from '../modules/settings'
 
 afterEach(() => {
@@ -1429,5 +1432,264 @@ describe('auto 回退说明与 ADR-0003 真实行为一致', () => {
     const text = wrapper.find('.page[aria-label="连接"]').text()
     expect(text).toContain('只在回答开始输出前回退')
     expect(text).toContain('不会自动重试')
+  })
+})
+
+// ---------- #21 词库补录与纠错统计 ----------
+
+/** B 站采集链路的 fetch 桩：view → nav → player/wbi/v2 → 字幕 JSON → 弹幕 XML。 */
+function stubBiliLookupFetch(
+  options: {
+    viewStatus?: number
+    subtitleBody?: unknown
+    danmakuXml?: string
+  } = {},
+): string[] {
+  const calls: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.includes('/x/web-interface/view')) {
+        if (options.viewStatus !== undefined && options.viewStatus >= 400) {
+          return new Response('', { status: options.viewStatus })
+        }
+        return new Response(
+          JSON.stringify({
+            data: { bvid: 'BV1xx411c7mD', cid: 42, title: '横评：某品牌', duration: 600 },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/x/web-interface/nav')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              wbi_img: {
+                img_url: 'https://i0.hdslb.com/bfs/wbi/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png',
+                sub_url: 'https://i0.hdslb.com/bfs/wbi/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png',
+              },
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/x/player/wbi/v2')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              subtitle: {
+                subtitles: [{ lan: 'zh-CN', subtitle_url: '//aisubtitle.hdslb.com/bfs/subtitle/x.json' }],
+              },
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('aisubtitle.hdslb.com')) {
+        return new Response(
+          JSON.stringify(options.subtitleBody ?? { body: [{ from: 171, to: 175, content: '某某品牌限时折扣' }] }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('comment.bilibili.com')) {
+        return new Response(options.danmakuXml ?? '<i></i>', { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }),
+  )
+  return calls
+}
+
+describe('#21 广告词库：BV 号 + 时间点提取候选词', () => {
+  beforeEach(() => {
+    // 采集器有页面生命周期缓存（player 接口/ wbi 密钥）：用例间清掉，避免串数据。
+    resetPlayerApiCache()
+    resetWbiKeyCache()
+  })
+
+  async function runLookup(wrapper: ReturnType<typeof mount>, bvid: string, time: string): Promise<void> {
+    const toggle = wrapper.findAll('button').find((item) => item.text().includes('按 BV 号 + 时间点'))
+    await toggle?.trigger('click')
+    await flushPromises()
+    await wrapper.find('input[aria-label="补录视频 BV 号"]').setValue(bvid)
+    await wrapper.find('input[aria-label="补录时间点"]').setValue(time)
+    await findButton(wrapper, '提取候选词').trigger('click')
+    await flushPromises()
+    await flushPromises()
+  }
+
+  it('合法输入 → 显示窗口候选词 → 逐条勾选确认后写入用户层', async () => {
+    const calls = stubBiliLookupFetch()
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '03:20')
+    expect(calls.some((url) => url.includes('/x/web-interface/view?bvid=BV1xx411c7mD'))).toBe(true)
+
+    const chips = wrapper.findAll('.corpus-lookup .corpus-chip')
+    expect(chips.map((chip) => chip.text())).toEqual(['某某品牌限时折扣'])
+    // 人工确认前词库不变。
+    expect(await readUserCorpus()).toEqual([])
+
+    // 品类来自词库卡上的选择器：显式选 scripts，确认写进用户层的品类正确。
+    await wrapper.find('select[aria-label="词条品类"]').setValue('scripts')
+    await chips[0]?.trigger('click')
+    await findButton(wrapper, '确认入库（1）').trigger('click')
+    await flushPromises()
+
+    const entries = await readUserCorpus()
+    expect(entries).toHaveLength(1)
+    expect(entries[0]?.text).toBe('某某品牌限时折扣')
+    expect(entries[0]?.category).toBe('scripts')
+    expect(entries[0]?.note).toContain('BV1xx411c7mD')
+    expect(wrapper.text()).toContain('已补录 1 条')
+    // 列表同步出现新词条。
+    expect(wrapper.findAll('.corpus-word').map((item) => item.text())).toContain('某某品牌限时折扣')
+  })
+
+  it('全部取消（收起工具）时词库不变', async () => {
+    stubBiliLookupFetch()
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '03:20')
+    expect(wrapper.findAll('.corpus-lookup .corpus-chip')).toHaveLength(1)
+
+    await findButton(wrapper, '收起按 BV 号').trigger('click')
+    await flushPromises()
+
+    expect(await readUserCorpus()).toEqual([])
+  })
+
+  it('BV 号非法：明确提示且不发任何采集请求', async () => {
+    const calls = stubBiliLookupFetch()
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'not-a-bv', '03:20')
+    expect(calls).toHaveLength(0)
+    expect(wrapper.text()).toContain('BV 号格式不对')
+  })
+
+  it('时间点非法：明确提示', async () => {
+    stubBiliLookupFetch()
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '99:99')
+    expect(wrapper.text()).toContain('时间点格式不对')
+  })
+
+  it('采集失败（view 接口 404）：明确提示没拿到视频信息', async () => {
+    stubBiliLookupFetch({ viewStatus: 404 })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '03:20')
+    expect(wrapper.text()).toContain('没拿到视频信息')
+  })
+
+  it('窗口内词表提不出候选：不静默，给出「用模型提取」入口', async () => {
+    stubBiliLookupFetch({ subtitleBody: { body: [{ from: 171, to: 175, content: '我们' }] } })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '03:20')
+    expect(wrapper.findAll('.corpus-lookup .corpus-chip')).toHaveLength(0)
+    expect(wrapper.text()).toContain('没有提取到候选词')
+    expect(wrapper.find('[aria-label="用模型提取候选词"]').exists()).toBe(true)
+  })
+
+  it('词库已满：逐条原因透出（明确提示超限），不写坏数据', async () => {
+    const fullCorpus = Array.from({ length: 500 }, (_item, index) => ({
+      text: `补录词${index}`,
+      category: 'scripts',
+      kind: 'script',
+      weight: 2,
+      note: '',
+      createdAt: 'x',
+      hitCount: 0,
+      lastHitAt: '',
+    }))
+    await chrome.storage.local.set({ biliHelperUserCorpus: fullCorpus })
+    stubBiliLookupFetch()
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await runLookup(wrapper, 'BV1xx411c7mD', '03:20')
+    await wrapper.findAll('.corpus-lookup .corpus-chip')[0]?.trigger('click')
+    await findButton(wrapper, '确认入库（1）').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('词库已满')
+    expect(await readUserCorpus()).toHaveLength(500)
+  })
+})
+
+describe('#21 误判纠错只读统计卡', () => {
+  it('展示「不是广告 / 漏检补标」计数与最近记录，一键清空后回空态', async () => {
+    await chrome.storage.local.set({
+      [AD_FEEDBACK_STORAGE_KEY]: {
+        'BV1xx411c7mD:111': {
+          cid: 111,
+          notAds: [{ start: 10, end: 20 }],
+          missedAds: [{ start: 100, end: 120 }],
+          updatedAt: 3000,
+        },
+        'BV2xx411c7mE:222': {
+          cid: 222,
+          notAds: [],
+          missedAds: [{ start: 5, end: 9 }],
+          updatedAt: 2000,
+        },
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const page = wrapper.find('.page[aria-label="诊断"]')
+    expect(page.text()).toContain('不是广告 1 段')
+    expect(page.text()).toContain('漏检补标 2 段')
+    expect(page.text()).toContain('涉及 2 个视频')
+    expect(page.findAll('.feedback-stat-item')).toHaveLength(3)
+    expect(page.find('.feedback-stat-item').text()).toContain('BV1xx411c7mD')
+
+    await wrapper.find('[aria-label="清空纠错记录"]').trigger('click')
+    await flushPromises()
+    expect(page.text()).toContain('还没有误判纠错记录')
+    expect(page.findAll('.feedback-stat-item')).toHaveLength(0)
+    const raw = (await chrome.storage.local.get(AD_FEEDBACK_STORAGE_KEY)) as Record<string, unknown>
+    expect(raw[AD_FEEDBACK_STORAGE_KEY]).toBeUndefined()
+    expect(wrapper.text()).toContain('已清空本机纠错记录')
+  })
+
+  it('没有记录时是空态且清空按钮禁用；只读卡不产生写入', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    const page = wrapper.find('.page[aria-label="诊断"]')
+    expect(page.text()).toContain('还没有误判纠错记录')
+    const clear = wrapper.find('[aria-label="清空纠错记录"]')
+    expect((clear.element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('清空失败：红灯提示，不假装已清空', async () => {
+    await chrome.storage.local.set({
+      [AD_FEEDBACK_STORAGE_KEY]: {
+        'BV1xx411c7mD:111': { cid: 111, notAds: [{ start: 10, end: 20 }], missedAds: [], updatedAt: 1 },
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const removeSpy = chrome.storage.local.remove as unknown as ReturnType<typeof vi.fn>
+    removeSpy.mockRejectedValueOnce(new Error('quota'))
+    await wrapper.find('[aria-label="清空纠错记录"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('清空失败')
+    expect(wrapper.findAll('.feedback-stat-item')).toHaveLength(1)
   })
 })

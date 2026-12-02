@@ -146,6 +146,15 @@ export async function lookupCorpusCandidates(
       }
     }
     if (meta.cid === undefined) {
+      // view 接口失败时 collectVideoMeta 返回 {cid:undefined,title:'',duration:0} 的基线形状；
+      // 有标题/时长却缺 cid 才是播放器接口异常，两者提示分开，用户才知道该重试还是换 BV。
+      if (meta.title === '' && meta.duration === 0) {
+        return {
+          ok: false,
+          kind: 'collect',
+          reason: '没拿到视频信息：BV 号不存在、接口请求失败或当前网络不可用',
+        }
+      }
       return {
         ok: false,
         kind: 'collect',

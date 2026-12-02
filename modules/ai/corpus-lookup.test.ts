@@ -121,7 +121,8 @@ describe('lookupCorpusCandidates：采集失败不静默', () => {
   })
 
   it('元数据缺 cid：报播放器接口失败，避免拿 0 去拼请求', async () => {
-    const { deps } = makeDeps({ meta: { bvid: 'BV1xx411c7mD', cid: undefined, title: '', duration: 0 } })
+    // 有标题/时长却缺 cid：是播放器接口异常，不是 BV 不存在。
+    const { deps } = makeDeps({ meta: { bvid: 'BV1xx411c7mD', cid: undefined, title: '横评：某品牌', duration: 600 } })
     const result = await lookupCorpusCandidates(INPUT, deps)
     expect(result.ok).toBe(false)
     if (result.ok) return
