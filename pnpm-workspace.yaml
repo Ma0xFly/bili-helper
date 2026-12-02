@@ -2,3 +2,9 @@
 # 否则 WXT 依赖预检（wxt prepare / wxt build）会因缺失 esbuild 而失败。
 allowBuilds:
   esbuild: true
+
+# peer 依赖必须显式声明，不让 pnpm 自动补装。本项目的构建/测试 peer（vite、vue、
+# @vitejs/plugin-vue 等）都已在 devDependencies 里；关掉自动安装后依赖面完全由
+# package.json 决定，升级依赖时不会悄悄多出未声明的包。
+# 背景与 unocss 的版本上限见 docs/engineering-conventions.md「依赖与 peer 治理」。
+autoInstallPeers: false
