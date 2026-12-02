@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AiSettings } from './index'
 import {
   DEFAULT_SETTINGS,
@@ -202,5 +202,29 @@ describe('resolveDetectEndpoint（去广告专用端点）', () => {
     const resolved = resolveDetectEndpoint(settings)
     expect(resolved.baseUrl).toBe('https://chat.example/v1')
     expect(resolved.model).toBe('m-1')
+  })
+})
+describe('writeAiSettings 串行写链（并发保存不丢字段）', () => {
+  // 断言存储的最终形状而不是某次返回值：并发时每个写者只代表自己那一步，
+  // 用户真正在意的是两次保存后两个字段都在（ADR-0004 单入口 + 写链纪律）。
+  it('两次并发保存不同字段，最终两个字段都在', async () => {
+    await Promise.all([
+      writeAiSettings({ apiUrl: 'https://chat.example/v1' }),
+      writeAiSettings({ model: 'gpt-x' }),
+    ])
+    const settings = await readAiSettings()
+    expect(settings.apiUrl).toBe('https://chat.example/v1')
+    expect(settings.model).toBe('gpt-x')
+  })
+
+  it('一次写入失败不阻断后续写链（失败只影响本次）', async () => {
+    const set = chrome.storage.sync.set as unknown as ReturnType<typeof vi.fn>
+    set.mockRejectedValueOnce(new Error('QUOTA_BYTES quota exceeded'))
+    await expect(writeAiSettings({ model: 'm-fail' })).rejects.toThrow('QUOTA_BYTES')
+    // 下一次写入应正常执行（写链不被 rejected promise 卡死）。
+    await writeAiSettings({ apiUrl: 'https://after-failure.example/v1' })
+    const settings = await readAiSettings()
+    expect(settings.apiUrl).toBe('https://after-failure.example/v1')
+    expect(settings.model).toBe('')
   })
 })

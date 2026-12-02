@@ -135,11 +135,20 @@ export async function readAiSettings(): Promise<AiSettings> {
   return normalizeSettings(result[STORAGE_KEY])
 }
 
+// 写链：读-合并-写必须整体串行。设置页、配置方案应用、备份导入都经这一个入口，
+// 两个写者并发时后一个必须看到前一个的结果，否则各自基于旧快照合并、互相覆盖字段。
+let writeChain: Promise<unknown> = Promise.resolve()
+
 export async function writeAiSettings(partial: Partial<AiSettings>): Promise<AiSettings> {
-  const current = await readAiSettings()
-  const next = normalizeSettings({ ...current, ...partial })
-  await chrome.storage.sync.set({ [STORAGE_KEY]: next })
-  return next
+  const run = async (): Promise<AiSettings> => {
+    const current = await readAiSettings()
+    const next = normalizeSettings({ ...current, ...partial })
+    await chrome.storage.sync.set({ [STORAGE_KEY]: next })
+    return next
+  }
+  const chained = writeChain.then(run, run)
+  writeChain = chained.catch(() => undefined)
+  return chained
 }
 
 // 逐字段继承：向量侧字段 trim 后仍为空才回落对话侧，非空时返回 trim 后的值，
