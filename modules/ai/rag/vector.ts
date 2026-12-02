@@ -14,6 +14,7 @@ import {
   windowVectorKey,
   writeVectors,
 } from './cache'
+import type { WindowVectorScope } from './cache'
 import type { CorpusSignal } from './corpus'
 import { AD_SIGNAL_CORPUS, corpusContentHash, corpusDocuments } from './corpus'
 
@@ -161,6 +162,9 @@ export async function getWindowVectors(
 /**
  * 向量召回：窗口向量与语料向量两两余弦（取每窗口的最高分），过滤相似度下限后降序返回。
  * 向量端点失败抛错向上——降级链由编排层决定（纯词表续跑）。
+ *
+ * `cacheScope` 是服务端多用户的清理策略：传入当前嵌入模型/端点后，窗口缓存的清理按作用域进行，
+ * 同 scope 下其他视频的向量保留（多用户互不误删）；浏览器端不传，保持「换视频清旧键」的配额保护。
  */
 export async function rankWindowsByVector(
   windows: SubtitleWindow[],
@@ -168,10 +172,15 @@ export async function rankWindowsByVector(
   endpoint: ChatEndpoint,
   signal?: AbortSignal,
   corpus: readonly CorpusSignal[] = AD_SIGNAL_CORPUS,
+  cacheScope?: WindowVectorScope,
 ): Promise<VectorRankedWindow[]> {
   if (windows.length === 0) return []
-  // 每个视频进来先清掉其他视频的窗口缓存键：旧视频字幕修正产生的新旧向量键不会无期限堆积。
-  await pruneStaleWindowVectors(videoIdentityKey(video.bvid, video.cid))
+  // 每个视频进来先清掉过期窗口缓存：浏览器按当前视频清（旧视频字幕修正产生的新旧向量键不堆积）；
+  // 服务端按模型/端点清（换模型才能回收旧向量空间，同 scope 其他用户的视频不被误删）。
+  await pruneStaleWindowVectors(
+    videoIdentityKey(video.bvid, video.cid),
+    cacheScope ? { keepScope: cacheScope } : {},
+  )
   const [corpusVectors, windowVectors] = await Promise.all([
     getCorpusVectors(endpoint, signal, corpus),
     getWindowVectors(windows, videoIdentityKey(video.bvid, video.cid), endpoint, signal),

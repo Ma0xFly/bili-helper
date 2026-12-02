@@ -211,3 +211,107 @@ describe('窗口缓存：文本哈希命中判定与换视频清旧', () => {
     expect(await readVectors(oldKey)).toBeNull()
   })
 })
+
+// 服务端多用户路径：不能沿用浏览器「同一时间只看一个视频」的清理假设（会互相清掉别人的窗口向量），
+// 改为按「嵌入模型 + 端点」维度清旧键——同 scope 下各视频保留，换模型/端点才回收。
+describe('窗口缓存分维度治理（服务端多用户）', () => {
+  function countingFetch(): ReturnType<typeof vi.fn> {
+    return vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { input: string[]; model?: string }
+      // 不同模型返回不同向量，便于断言「不同向量空间不混用」。
+      const vector = body.model === 'emb-other' ? [0, 1] : [1, 0]
+      return new Response(
+        JSON.stringify({ data: body.input.map((_input, index) => ({ index, embedding: vector })) }),
+        { status: 200 },
+      )
+    })
+  }
+
+  const OTHER_MODEL: ChatEndpoint = { ...ENDPOINT, model: 'emb-other' }
+  const OTHER_ENDPOINT: ChatEndpoint = { ...ENDPOINT, baseUrl: 'https://emb.other.example/v1' }
+  const WINDOWS = chunkSubtitleWindows([{ start: 0, end: 5, text: '恰饭' }])
+
+  function keyOf(videoKey: string, endpoint: ChatEndpoint): string {
+    return windowVectorKey({ videoKey, model: endpoint.model, baseUrl: endpoint.baseUrl })
+  }
+
+  it('keepScope：按模型/端点清旧键，同 scope 下多个视频全部保留', async () => {
+    vi.stubGlobal('fetch', countingFetch())
+    await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV2:2', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV1:1', OTHER_MODEL)
+    await getWindowVectors(WINDOWS, 'BV1:1', OTHER_ENDPOINT)
+
+    await pruneStaleWindowVectors('BV9:9', {
+      keepScope: { model: ENDPOINT.model, baseUrl: ENDPOINT.baseUrl },
+    })
+
+    // 同 scope 的不同视频都还在（多用户共享服务端时不能互相清）。
+    expect(await readVectors(keyOf('BV1:1', ENDPOINT))).not.toBeNull()
+    expect(await readVectors(keyOf('BV2:2', ENDPOINT))).not.toBeNull()
+    // 其他模型/端点的旧键被回收。
+    expect(await readVectors(keyOf('BV1:1', OTHER_MODEL))).toBeNull()
+    expect(await readVectors(keyOf('BV1:1', OTHER_ENDPOINT))).toBeNull()
+  })
+
+  it('keepScope 为空模型/端点时是无效 scope：不清任何键（防误删）', async () => {
+    vi.stubGlobal('fetch', countingFetch())
+    await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV2:2', ENDPOINT)
+
+    await pruneStaleWindowVectors('BV9:9', { keepScope: { model: '', baseUrl: '' } })
+
+    expect(await readVectors(keyOf('BV1:1', ENDPOINT))).not.toBeNull()
+    expect(await readVectors(keyOf('BV2:2', ENDPOINT))).not.toBeNull()
+  })
+
+  it('rankWindowsByVector 带 scope：换视频不清同 scope 其他视频，但回收其他模型/端点', async () => {
+    vi.stubGlobal('fetch', countingFetch())
+    await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV1:1', OTHER_MODEL)
+
+    await rankWindowsByVector(
+      WINDOWS,
+      { bvid: 'BV2', cid: 2 },
+      ENDPOINT,
+      undefined,
+      undefined,
+      { model: ENDPOINT.model, baseUrl: ENDPOINT.baseUrl },
+    )
+
+    expect(await readVectors(keyOf('BV1:1', ENDPOINT))).not.toBeNull()
+    expect(await readVectors(keyOf('BV1:1', OTHER_MODEL))).toBeNull()
+  })
+
+  it('同视频不同模型/端点写不同向量空间，读回不串味且各自命中', async () => {
+    const fetchMock = countingFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV1:1', OTHER_MODEL)
+
+    expect((await readVectors(keyOf('BV1:1', ENDPOINT)))?.vectors).toEqual([[1, 0]])
+    expect((await readVectors(keyOf('BV1:1', OTHER_MODEL)))?.vectors).toEqual([[0, 1]])
+
+    // 再各读一次：分别命中自己的缓存，不重新嵌入。
+    await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+    await getWindowVectors(WINDOWS, 'BV1:1', OTHER_MODEL)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('脏数据容错：向量形状不对的条目按未命中处理，重算后覆盖', async () => {
+    const fetchMock = countingFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    await chrome.storage.local.set({
+      [`biliHelperRagVectorCache:${keyOf('BV1:1', ENDPOINT)}`]: {
+        vectors: 'not-a-matrix',
+        textHash: 'whatever',
+      },
+    })
+
+    const vectors = await getWindowVectors(WINDOWS, 'BV1:1', ENDPOINT)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(vectors).toEqual([[1, 0]])
+    expect((await readVectors(keyOf('BV1:1', ENDPOINT)))?.vectors).toEqual([[1, 0]])
+  })
+})
