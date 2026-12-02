@@ -1838,21 +1838,13 @@ onMounted(loadFeedbackStats)
                   <button
                     type="button"
                     class="ghost"
-                    aria-label="用模型提取候选词"
-                    :disabled="lookupModelBusy || lookupBusy"
-                    @click="runModelLookup"
-                  >
-                    {{ lookupModelBusy ? '模型提取中…' : '用模型提取' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="ghost"
                     :disabled="lookupBusy || lookupSelected.length === 0"
                     @click="confirmLookupEntries"
                   >
                     {{ lookupBusy ? '入库中…' : `确认入库（${lookupSelected.length}）` }}
                   </button>
                 </div>
+                <!-- 模型提取只在词表口径提不出候选时给入口（ticket 口径：一次调用、只产候选）。 -->
                 <div v-else-if="lookupHasSourceTexts" class="corpus-actions">
                   <button
                     type="button"
