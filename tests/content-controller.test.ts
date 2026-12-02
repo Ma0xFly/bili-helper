@@ -3,7 +3,7 @@
 // 归零自动 seek 到 ad.end，跳过按「实际节省秒数」写入统计；
 // 总开关/页内开关 gate 全部跳转逻辑；SPA 换 bvid 整体复位并重跑管线。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AdSkipController, MARKS_SYNC_INTERVAL_MS } from '../modules/content/ad-skip-controller'
+import { AdSkipController } from '../modules/content/ad-skip-controller'
 import type { AdSkipControllerDeps } from '../modules/content/ad-skip-controller'
 import { ui } from '../modules/content/ui-state'
 import { DEFAULT_SETTINGS } from '../modules/settings'
@@ -278,9 +278,9 @@ async function endpoint(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0)
 }
 
-describe('进度条广告标记跟随', () => {
-  const PLAYER = { left: 100, top: 200, width: 800, height: 450 } // bottom = 650
-  const BAR = { left: 120, top: 600, width: 760, height: 6 } // 中心线 y = 603
+describe('进度条广告标记数据（几何由站点层负责）', () => {
+  const PLAYER = { left: 100, top: 200, width: 800, height: 450 }
+  const BAR = { left: 120, top: 600, width: 760, height: 6 }
 
   async function marksHarness(bar: HTMLElement | null) {
     const harness = await makeHarness({ bar })
@@ -291,61 +291,21 @@ describe('进度条广告标记跟随', () => {
     return harness
   }
 
-  it('标记盒锚在进度条本体实时几何上；条被收起（下移出界）需连续两拍确认才隐藏，滑回立即恢复', async () => {
-    const bar = document.createElement('div')
-    await marksHarness(bar)
-
-    expect(ui.marks.length).toBe(1)
-    // AD 100–130s / 总长 600s → 条内百分比定位；盒子 = 进度条相对播放器的几何。
-    expect(ui.marks[0]).toMatchObject({ leftPct: (100 / 600) * 100, widthPct: (30 / 600) * 100 })
-    expect(ui.marksBox).toEqual({ visible: true, left: 20, top: 403, width: 760 })
-
-    // B 站控制层收起：进度条随动画移出播放器下界。淡出动画中间态只观察到一拍不可见——
-    // 标记不许闪没（这正是"一直刷新闪烁"的来源），连续两拍确认后才隐藏。
-    stubRect(bar, { left: 120, top: 700, width: 760, height: 6 })
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox.visible).toBe(true)
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
+  it('广告标记落位数据：百分比 + 段起点（命中区点击/提示跳转依赖 start 秒）', async () => {
+    await marksHarness(document.createElement('div'))
+    expect(ui.marks).toHaveLength(1)
+    expect(ui.marks[0]).toMatchObject({
+      leftPct: (100 / 600) * 100,
+      widthPct: (30 / 600) * 100,
+      start: 100,
+    })
+    // 控制器不再写标记盒几何（ui.marksBox 归 Shadow 回退形态的跟踪器）。
     expect(ui.marksBox.visible).toBe(false)
-
-    stubRect(bar, BAR)
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox.visible).toBe(true)
   })
 
-  it('防闪烁：几何取整写入，亚像素抖动不再产生新样式值', async () => {
-    const bar = document.createElement('div')
-    await marksHarness(bar)
-    expect(ui.marksBox).toEqual({ visible: true, left: 20, top: 403, width: 760 })
-
-    // 进度条几何抖动（播放中的常见现象）：取整后落回同一组值，不触发重渲染。
-    stubRect(bar, { left: 120.3, top: 600.2, width: 759.7, height: 6.2 })
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox).toEqual({ visible: true, left: 20, top: 403, width: 760 })
-  })
-
-  it('控制层 opacity 淡出：连续两拍确认后隐藏；淡入立即恢复', async () => {
-    const bar = document.createElement('div')
-    await marksHarness(bar)
-    expect(ui.marksBox.visible).toBe(true)
-
-    const styleSpy = vi
-      .spyOn(window, 'getComputedStyle')
-      .mockReturnValue({ display: '', visibility: '', opacity: '0' } as CSSStyleDeclaration)
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox.visible).toBe(true) // 第一拍：动画中间态，不闪
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox.visible).toBe(false)
-
-    styleSpy.mockReturnValue({ display: '', visibility: '', opacity: '1' } as CSSStyleDeclaration)
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox.visible).toBe(true)
-    styleSpy.mockRestore()
-  })
-
-  it('找不到进度条本体：标记隐藏，不再退回按播放器高度猜的固定位置', async () => {
+  it('找不到进度条本体：标记数据保留，几何由回退形态跟踪器决定', async () => {
     await marksHarness(null)
-    expect(ui.marks.length).toBe(1) // 数据在，但无处可挂
+    expect(ui.marks).toHaveLength(1)
     expect(ui.marksBox.visible).toBe(false)
   })
 
@@ -424,18 +384,6 @@ describe('进度条广告标记跟随', () => {
     await flushMicrotasks()
     expect(detectAds).toHaveBeenCalledTimes(2) // 第二次是 BV2 的检测；回到 BV1 走负缓存
     expect(ui.ads).toEqual([])
-  })
-
-  it('播放器几何变化（resize/滚动）后盒子重挂到新位置的进度条上', async () => {
-    const bar = document.createElement('div')
-    const harness = await marksHarness(bar)
-    expect(ui.marksBox).toEqual({ visible: true, left: 20, top: 403, width: 760 })
-
-    // 页面下滚 300px：播放器与进度条一起移动。
-    stubRect(harness.container, { ...PLAYER, top: -100 })
-    stubRect(bar, { ...BAR, top: 300 })
-    await vi.advanceTimersByTimeAsync(MARKS_SYNC_INTERVAL_MS)
-    expect(ui.marksBox).toEqual({ visible: true, left: 20, top: 403, width: 760 })
   })
 })
 

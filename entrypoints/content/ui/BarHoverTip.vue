@@ -13,7 +13,7 @@ const sourceLabel = computed(() =>
 
 <template>
   <div
-    v-if="hover.active && ui.marksBox.visible"
+    v-if="hover.active"
     class="bh-bar-tip"
     :style="{ left: `${hover.left}px`, bottom: `${hover.bottom}px` }"
     @mouseenter="ui.actions.keepBarHover"

@@ -14,6 +14,7 @@ import {
 import { installFetchPatch, installXhrPatch } from '../modules/features/intercept/install'
 import { videoFilterInterceptorRegistration } from '../modules/features/filter/feed-interceptor'
 import { commentIpRegistration } from '../modules/features/enhance/comment-ip'
+import { installRouteEvents } from '../modules/shared/route-events'
 
 export default defineContentScript({
   matches: [
@@ -31,6 +32,9 @@ export default defineContentScript({
   world: 'MAIN',
   runAt: 'document_start',
   main() {
+    // SPA 路由广播（#18）：隔离世界的内容脚本靠这个事件做即时站点检查，
+    // 不再 1.5s 轮询等导航。patch 必须最先装（早于任何页面路由调用）。
+    installRouteEvents(window)
     const runtime = new InterceptRuntime()
     installFetchPatch(runtime, window)
     installXhrPatch(runtime, window.XMLHttpRequest, window)

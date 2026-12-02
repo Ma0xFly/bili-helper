@@ -27,6 +27,13 @@ export interface FeatureManagerDeps {
   clearInterval: (id: number) => void
   /** 订阅功能配置存储变化；返回退订函数。 */
   subscribeConfigChanges: (listener: () => void) => () => void
+  /**
+   * 订阅 SPA 导航（主世界 history patch 广播的路由事件）；提供后管理器由导航事件
+   * 即时同步，不再依赖高频导航节拍（节拍退化为 navFallbackMs 兜底）。
+   */
+  subscribeNavigation?: (listener: () => void) => () => void
+  /** 导航兜底节拍（仅在提供了 subscribeNavigation 时生效；默认仍是 1.5s 节拍）。 */
+  navFallbackMs?: number
 }
 
 interface RegisteredFeature {
@@ -41,6 +48,7 @@ export class FeatureManager {
   private configs: FeatureConfigMap | null = null
   private navTimer: number | null = null
   private unsubscribe: (() => void) | null = null
+  private unsubscribeNavigation: (() => void) | null = null
   private lastSurface: PageSurface | null = null
 
   constructor(private readonly deps: FeatureManagerDeps) {}
@@ -58,7 +66,16 @@ export class FeatureManager {
       this.configs = null
     }
     this.unsubscribe = this.deps.subscribeConfigChanges(() => void this.onConfigChanged())
-    this.navTimer = this.deps.setInterval(() => this.sync(), FEATURE_NAV_CHECK_INTERVAL_MS)
+    if (this.deps.subscribeNavigation) {
+      // 事件驱动：路由变化立即同步；节拍只做兜底（事件漏掉时自愈）。
+      this.unsubscribeNavigation = this.deps.subscribeNavigation(() => this.sync())
+      this.navTimer = this.deps.setInterval(
+        () => this.sync(),
+        this.deps.navFallbackMs ?? FEATURE_NAV_CHECK_INTERVAL_MS,
+      )
+    } else {
+      this.navTimer = this.deps.setInterval(() => this.sync(), FEATURE_NAV_CHECK_INTERVAL_MS)
+    }
     this.sync()
   }
 
@@ -71,6 +88,8 @@ export class FeatureManager {
     }
     this.unsubscribe?.()
     this.unsubscribe = null
+    this.unsubscribeNavigation?.()
+    this.unsubscribeNavigation = null
     this.lastSurface = null
   }
 

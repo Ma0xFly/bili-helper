@@ -9,8 +9,11 @@ import PanelApp from './ui/panel/PanelApp.vue'
 import { ui } from '../../modules/content/ui-state'
 import { AdSkipController } from '../../modules/content/ad-skip-controller'
 import type { PlayerAdapter, TimerApi } from '../../modules/content/ad-skip-controller'
-import { MarksBoxTracker } from '../../modules/content/marks-box'
+import { barEffectivelyVisible, MarksBoxTracker } from '../../modules/content/marks-box'
 import { NativeMarksInjector } from '../../modules/content/native-marks'
+import { SiteLoop, type SiteWakeReason } from '../../modules/content/site-loop'
+import { syncOverlayGeometry } from '../../modules/content/overlay-geometry'
+import { createMutationBatch } from '../../modules/shared/mutation-batch'
 import { formatCompactTime } from '../../modules/content/logic'
 import { readAdFeedback, writeAdFeedback } from '../../modules/content/ad-feedback'
 import {
@@ -175,21 +178,22 @@ export default defineContentScript({
       return null
     }
 
+    /** 等播放器出现：loadedmetadata 事件驱动 + 一次超时兜底（不再 300ms 轮询）。 */
     async function waitForVideo(timeoutMs: number): Promise<HTMLVideoElement | null> {
       const found = findVideo()
       if (found) return found
-      const started = Date.now()
       return new Promise((resolve) => {
-        const timer = window.setInterval(() => {
-          const current = findVideo()
-          if (current) {
-            window.clearInterval(timer)
-            resolve(current)
-          } else if (Date.now() - started > timeoutMs) {
-            window.clearInterval(timer)
-            resolve(null)
-          }
-        }, 300)
+        let settled = false
+        const finish = (video: HTMLVideoElement | null): void => {
+          if (settled) return
+          settled = true
+          window.document.removeEventListener('loadedmetadata', onMetadata, true)
+          window.clearTimeout(timer)
+          resolve(video)
+        }
+        const onMetadata = (): void => finish(findVideo())
+        window.document.addEventListener('loadedmetadata', onMetadata, true)
+        const timer = window.setTimeout(() => finish(findVideo()), timeoutMs)
       })
     }
 
@@ -261,13 +265,32 @@ export default defineContentScript({
 
     // ---------- 章节标记（官方看点 + AI 总结时间线 → 进度条刻度，点击跳转） ----------
     // 官方看点零 token（player 接口）；AI 时间线只在用户手动点总结后出现，并按 bvid:cid
-    // 缓存——总结花过 token，时间线不能随刷新蒸发。几何与广告标记共用 MarksBoxTracker 口径。
-    const chapterMarksBox = new MarksBoxTracker({
+    // 缓存——总结花过 token，时间线不能随刷新蒸发。
+    //
+    // #18 收敛：广告/章节两套 MarksBoxTracker 合并为一套，且只在「原生注入不可用」的
+    // 回退形态下启动轮询；原生标记正常时标记长在进度条里，不需要任何几何轮询。
+    const fallbackMarksBox = new MarksBoxTracker({
       timers,
       player: playerAdapter,
       getVideo: findVideo,
-      isRelevant: () => ui.chapterMarks.length > 0,
+      isRelevant: () =>
+        !ui.nativeMarksActive && (ui.marks.length > 0 || ui.chapterMarks.length > 0),
     })
+
+    function syncFallbackMarksBox(): void {
+      const relevant = !ui.nativeMarksActive && (ui.marks.length > 0 || ui.chapterMarks.length > 0)
+      if (!relevant) {
+        fallbackMarksBox.stop()
+        return
+      }
+      fallbackMarksBox.start()
+      fallbackMarksBox.syncNow()
+    }
+
+    /** 浮层几何（悬停提示/提示条/chip 的定位基准）：与「有没有广告」无关。 */
+    function syncOverlay(): void {
+      syncOverlayGeometry({ player: playerAdapter, getVideo: findVideo })
+    }
 
     // ---------- 标记原生一体化：注入 B 站进度条本体 ----------
     // 广告底段与章节刻度长在原生条里（pointer-events:none，点击/拖拽/悬停预览全归原生），
@@ -279,11 +302,33 @@ export default defineContentScript({
       getMarks: () => ui.marks,
       getChapters: () => ui.chapterMarks,
       getDark: () => ui.dark,
+      seek: (seconds) => {
+        const video = findVideo()
+        if (!video) return
+        try {
+          video.currentTime = seconds
+        } catch {
+          // 播放器拒绝 seek：静默忽略。
+        }
+      },
+      requestFrame: (callback) => window.requestAnimationFrame(callback),
+      cancelFrame: (id) => window.cancelAnimationFrame(id),
+      // 悬停提示与原生控制层同源：控制层淡出（opacity/visibility）即不可见。
+      isBarVisible: () => {
+        const video = findVideo()
+        const container = video ? findPlayerContainer(video) : null
+        const bar = findProgressElement(container)
+        return !bar || barEffectivelyVisible(bar, container)
+      },
+      isDocumentHidden: () => window.document.hidden,
     })
     // 数据/亮暗变化即时重渲染（deep：mark.done 原位翻转也要跟上）；心跳兜底重注入。
     watch(
       () => [ui.marks, ui.chapterMarks, ui.dark],
-      () => nativeMarks.sync(),
+      () => {
+        nativeMarks.sync()
+        syncFallbackMarksBox()
+      },
       { deep: true },
     )
     // 提示卡跨过原生预览区时的保活（指针离开进度条、进入提示卡的间隙防闪没）。
@@ -316,7 +361,7 @@ export default defineContentScript({
         timeText: formatCompactTime(chapter.start),
         source: chapter.source,
       }))
-      if (ui.chapterMarks.length > 0) chapterMarksBox.start()
+      syncFallbackMarksBox()
       console.info(
         `[bili-helper] 章节标记：官方=${chapterOfficial.length} AI=${chapterAi.length} 上条=${ui.chapterMarks.length}`,
       )
@@ -331,7 +376,7 @@ export default defineContentScript({
         chapterOfficial = []
         chapterAi = []
         ui.chapterMarks = []
-        chapterMarksBox.stop()
+        syncFallbackMarksBox()
         return
       }
       if (bvid !== chapterBvid) {
@@ -403,7 +448,6 @@ export default defineContentScript({
     // ---------- 面板会话：懒采集上下文（视频/字幕/弹幕/评论）供总结/提问使用 ----------
     // 只在面板实际可见（设置读回 + 总开关/页内开关 + 非全屏）且页面可见（非后台标签）时采集；
     // 退避按 bvid 记忆（导航即重置，SPA 快切不困在旧冷却里），失败指数退避带封顶。
-    const PANEL_TIME_POLL_MS = 500
     let panelCollectFailures = 0
     let panelNextCollectAt = 0
     let panelCollectBvid: string | null = null
@@ -515,11 +559,6 @@ export default defineContentScript({
     // 周期检查驱动就绪三重门与失位重插（原版为 500ms 重试链 + 观察器，这里以 1.5s 周期承担）。
     placement.tick()
 
-    // 标签页从后台回到前台：立即补采（后台期间被 document.hidden 门拦住）。
-    window.document.addEventListener('visibilitychange', () => {
-      if (window.document.visibilityState === 'visible') void syncPanelSession()
-    })
-
     function getPanelPageState(): PanelPageState {
       return { available: true, pageEnabled: panel.pageEnabled, masterEnabled: panel.masterEnabled }
     }
@@ -562,7 +601,7 @@ export default defineContentScript({
         if (!chaptersEnabled) {
           ui.chapterMarks = []
           ui.summarySegments = []
-          chapterMarksBox.stop()
+          syncFallbackMarksBox()
         } else {
           chapterDone = false // 重新开启：下一拍重跑采集（缓存请求免网络重复）。
           void syncChapters()
@@ -570,28 +609,74 @@ export default defineContentScript({
       }
     })
 
-    // ---------- 导航 / 亮暗观测 ----------
-    // SPA 换视频（pushState）不整页刷新：周期检查兜底 + 根节点 DOM 变化即时触发。
-    const NAV_CHECK_INTERVAL_MS = 1_500
-    window.setInterval(() => {
+    // ---------- 站点循环：事件驱动 + 低频兜底（#18 替代 1.5s 全量轮询） ----------
+    // 唤醒来源：媒体事件（loadedmetadata/durationchange/play/pause）、全屏/可见性变化、
+    // 主世界广播的 SPA 路由事件（intercept.content.ts patch history）；8s 兜底只做保险。
+    // 面板落位/章节采集未完成的启动期用 1.5s 紧凑节拍，完成后自动退回 8s。
+    const SITE_LOOP_STARTED_AT = Date.now()
+    let settleDeadline = Date.now() + 20_000
+    let firstWakeAt = 0
+
+    function sitePending(): boolean {
+      if (Date.now() > settleDeadline) return false
+      const placementState = placement.debugState()
+      const placementPending =
+        placementState.mode !== 'none' &&
+        !placementState.inlineConnected &&
+        !placementState.dockConnected
+      return placementPending || (!chapterDone && chapterBvid !== null)
+    }
+
+    function updatePanelTime(): void {
+      if (!panel.masterEnabled || !panel.pageEnabled) return
+      const video = findVideo()
+      if (video) ui.currentTime = video.currentTime
+    }
+
+    function siteWake(reason: SiteWakeReason): void {
+      if (reason === 'route' || reason === 'loadedmetadata' || reason === 'durationchange') {
+        settleDeadline = Date.now() + 20_000
+      }
+      if (firstWakeAt === 0) firstWakeAt = Date.now()
       controller.retryIfNeeded()
       controller.checkNavigation()
+      controller.requestRemesh()
+      syncOverlay()
       void syncPanelSession()
       void syncChapters()
       placement.tick()
-    }, NAV_CHECK_INTERVAL_MS)
-    try {
-      new MutationObserver(() => {
-        controller.applyDark()
-        controller.checkNavigation()
-      }).observe(window.document.documentElement, {
-        attributes: true,
-        attributeFilter: ['class'],
-        childList: true,
-      })
-    } catch {
-      // MutationObserver 错过时由周期检查兜底。
+      nativeMarks.wake(reason)
+      nativeMarks.syncHoverVisibility()
+      if (reason === 'pause') fallbackMarksBox.stop()
+      else syncFallbackMarksBox()
+      updatePanelTime()
     }
+
+    const siteLoop = new SiteLoop({
+      timers,
+      doc: window.document,
+      win: window,
+      video: () => findVideo(),
+      onWake: siteWake,
+      pending: sitePending,
+    })
+
+    // 根节点 class 变化（夜间模式/SPA 换面）与播放器重挂：微批一次处理，不再逐条回调。
+    const documentObserver = createMutationBatch(() => {
+      controller.applyDark()
+      controller.checkNavigation()
+      syncFallbackMarksBox()
+      syncOverlay()
+    })
+    documentObserver.observe(window.document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class'],
+      childList: true,
+    })
+
+    // 播放进度事件驱动（替代 500ms 轮询）：面板「当前播放段高亮」数据源。
+    window.document.addEventListener('timeupdate', updatePanelTime, true)
+    window.document.addEventListener('seeked', updatePanelTime, true)
 
     // 全屏：把 shadow host 移进全屏元素（保证浮层在顶层），并重做标；
     // 面板随全屏隐藏（提示条/标记不受影响）。
@@ -611,7 +696,8 @@ export default defineContentScript({
         }
       }
       controller.requestRemesh()
-      chapterMarksBox.requestRemesh()
+      fallbackMarksBox.requestRemesh()
+      syncOverlay()
       nativeMarks.recheck()
     }
     window.document.addEventListener('fullscreenchange', onFullscreenChange)
@@ -619,16 +705,12 @@ export default defineContentScript({
     // 扩展重载/失效：摘掉注入进原生条的节点与样式，内联面板 wrapper 与浮动 dock wrapper
     // 一并从宿主 DOM 移除（不留空壳；Shadow 浮层随宿主自生自灭）。
     ctx.onInvalidated(() => {
+      siteLoop.stop()
+      documentObserver.disconnect()
+      fallbackMarksBox.stop()
       nativeMarks.dispose()
       placement.dispose()
     })
-
-    // 播放进度轮询：AI 面板「当前播放段高亮」数据源（面板隐藏时停表省电）。
-    window.setInterval(() => {
-      if (!panel.masterEnabled || !panel.pageEnabled) return
-      const video = findVideo()
-      if (video) ui.currentTime = video.currentTime
-    }, PANEL_TIME_POLL_MS)
 
     // ---------- 面板启动：设置读回前保持隐藏（panelEnabled=false 不闪现），再读开关并首采 ----------
     try {
@@ -639,10 +721,20 @@ export default defineContentScript({
       // 读取失败保留默认 true（被动 UI 无惊扰），用户可在设置页切换。
     }
     panel.ready = true
+    syncOverlay()
     void syncPanelSession()
     void syncChapters()
 
     void controller.start()
     nativeMarks.start()
+    syncFallbackMarksBox()
+    siteLoop.start()
+    // 诊断输出（#18）：启动耗时与唤醒计数，便于真机前后对比空闲功耗。
+    console.info(
+      `[bili-helper] 站点循环启动：${Date.now() - SITE_LOOP_STARTED_AT}ms（事件驱动 + 8s 兜底）`,
+    )
+    window.setTimeout(() => {
+      console.info(`[bili-helper] 站点循环 60s 唤醒计数：${JSON.stringify(siteLoop.stats())}`)
+    }, 60_000)
   },
 })

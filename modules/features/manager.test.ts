@@ -179,3 +179,92 @@ describe('FeatureManager', () => {
     expect(FEATURE_NAV_CHECK_INTERVAL_MS).toBe(1500)
   })
 })
+
+describe('FeatureManager 导航订阅（#18：事件驱动替代高频导航节拍）', () => {
+  function makeNavigableHarness(initialHref: string) {
+    let href = initialHref
+    const configs: FeatureConfigMap = JSON.parse(JSON.stringify(DEFAULT_DUMMY_CONFIGS))
+    const navListeners: Array<() => void> = []
+    const intervalMs: number[] = []
+    let navUnsubscribed = 0
+    const manager = new FeatureManager({
+      readConfigs: async () => JSON.parse(JSON.stringify(configs)),
+      getHref: () => href,
+      setInterval: (handler, ms) => {
+        intervalMs.push(ms)
+        return intervalMs.length
+      },
+      clearInterval: () => {},
+      subscribeConfigChanges: () => () => {},
+      subscribeNavigation: (listener) => {
+        navListeners.push(listener)
+        return () => {
+          navUnsubscribed += 1
+          const index = navListeners.indexOf(listener)
+          if (index >= 0) navListeners.splice(index, 1)
+        }
+      },
+      navFallbackMs: 8_000,
+    })
+    return {
+      manager,
+      configs,
+      intervalMs,
+      get navUnsubscribed() {
+        return navUnsubscribed
+      },
+      navigate(next: string) {
+        href = next
+        navListeners.forEach((listener) => listener())
+      },
+    }
+  }
+
+  it('路由事件即时同步：首页→视频页时视频页功能启动、首页功能停止', async () => {
+    const harness = makeNavigableHarness(HOME)
+    const homeStarted = vi.fn()
+    const homeStopped = vi.fn()
+    const videoStarted = vi.fn()
+    harness.manager.register('adVideoBlocker', () => ({
+      start: homeStarted,
+      stop: homeStopped,
+    }))
+    harness.manager.register('steplessVideoRate', () => ({
+      start: videoStarted,
+      stop: () => {},
+    }))
+    await harness.manager.start()
+    expect(homeStarted).toHaveBeenCalledTimes(1) // 首页功能在跑
+    expect(videoStarted).not.toHaveBeenCalled() // 首页：视频页功能不跑
+
+    harness.navigate(VIDEO)
+    expect(videoStarted).toHaveBeenCalledTimes(1) // 导航事件即时生效，不等兜底节拍
+    expect(homeStopped).toHaveBeenCalledTimes(1)
+    harness.manager.stop()
+  })
+
+  it('导航兜底节拍退化为 8s（提供订阅时），stop 退订导航', async () => {
+    const harness = makeNavigableHarness(HOME)
+    await harness.manager.start()
+    expect(harness.intervalMs).toEqual([8_000])
+    harness.manager.stop()
+    expect(harness.navUnsubscribed).toBe(1)
+  })
+
+  it('未提供订阅时保持原 1.5s 导航节拍（向后兼容）', async () => {
+    const manager = new FeatureManager({
+      readConfigs: async () => JSON.parse(JSON.stringify(DEFAULT_DUMMY_CONFIGS)),
+      getHref: () => HOME,
+      setInterval: (_handler, ms) => {
+        intervals.push(ms)
+        return intervals.length
+      },
+      clearInterval: () => {},
+      subscribeConfigChanges: () => () => {},
+    })
+    const intervals: number[] = []
+    await manager.start()
+    expect(intervals).toEqual([FEATURE_NAV_CHECK_INTERVAL_MS])
+    manager.stop()
+  })
+})

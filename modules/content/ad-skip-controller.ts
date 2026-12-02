@@ -33,7 +33,6 @@ import {
   shouldSkipManually,
   sortedAds,
 } from './logic'
-import { MarksBoxTracker } from './marks-box'
 import type { MarksPlayerAdapter, TimerApi } from './marks-box'
 import { ui } from './ui-state'
 
@@ -44,18 +43,12 @@ export interface PlayerAdapter extends MarksPlayerAdapter {
   findVideo(): HTMLVideoElement | null
   waitForVideo(timeoutMs: number): Promise<HTMLVideoElement | null>
 }
-export {
-  MARKS_SYNC_INTERVAL_MS,
-  MARKS_HIDE_CONFIRM_TICKS,
-} from './marks-box'
-
 export const VIDEO_WAIT_TIMEOUT_MS = 15_000
 export const CHIP_DISPLAY_MS = 4_000
 export const VECTOR_HINT_DISPLAY_MS = 12_000
 export const COUNTDOWN_TICK_MS = 100
 export const MANUAL_BANNER_MS = 350
 export const SEEK_VERIFY_DELAY_MS = 250
-export const MEASURE_INTERVAL_MS = 2_000
 /**
  * 自动跳过置信度门槛：只有高置信段（LLM 定界确认）才弹横幅并接管进度条；
  * 极速匹配（纯检索兜底）置信度封顶 0.6——只上进度条标记，不自动跳，
@@ -126,39 +119,13 @@ export class AdSkipController {
     }, VECTOR_HINT_DISPLAY_MS)
   }
   private countdownTimer: number | null = null
-  private measureTimer: number | null = null
   private chipTimer: number | null = null
-  private lastRectKey = ''
-  /**
-   * 标记盒几何跟踪器（isRelevant = 有广告标记）：广告标记为空时整拍跳过，
-   * 盒子归属章节标记等其他消费方管理——两类标记共用同一套防闪烁口径。
-   */
-  private readonly marksBox: MarksBoxTracker
 
   private readonly onTick = (): void => {
     this.onTimeUpdate()
   }
-  private readonly onResize = (): void => {
-    this.measureIfMoved()
-  }
-  private readonly onScroll = (): void => {
-    this.measureIfMoved()
-  }
-  private readonly onFullscreen = (): void => {
-    this.lastRectKey = ''
-    this.measureIfMoved()
-  }
-  private readonly onMeasureTick = (): void => {
-    this.measureIfMoved()
-  }
 
   constructor(private readonly deps: AdSkipControllerDeps) {
-    this.marksBox = new MarksBoxTracker({
-      timers: deps.timers,
-      player: deps.player,
-      getVideo: () => this.player,
-      isRelevant: () => ui.marks.length > 0,
-    })
     ui.actions.onSkipNow = () => {
       if (this.bannerAd && this.pageEnabled && this.masterEnabled) {
         void this.performSkip(this.bannerAd)
@@ -442,59 +409,25 @@ export class AdSkipController {
     this.detachPlayer()
     this.player = video
     video.addEventListener('timeupdate', this.onTick)
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', this.onResize)
-      window.addEventListener('scroll', this.onScroll, true)
-      window.document.addEventListener('fullscreenchange', this.onFullscreen)
-    }
-    this.measureTimer = this.deps.timers.setInterval(this.onMeasureTick, MEASURE_INTERVAL_MS)
-    this.marksBox.start()
-    this.measureGeometry()
+    // 标记几何（浮层/原生条）由站点层的 overlay 几何同步 + 事件驱动更新，
+    // 控制器只维护「有哪些广告段」的数据（#18：去掉 2s 几何测量与标记盒轮询）。
+    this.buildMarks()
   }
 
   private detachPlayer(): void {
     this.player?.removeEventListener('timeupdate', this.onTick)
     this.player = null
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('resize', this.onResize)
-      window.removeEventListener('scroll', this.onScroll, true)
-      window.document.removeEventListener('fullscreenchange', this.onFullscreen)
-    }
-    if (this.measureTimer !== null) {
-      this.deps.timers.clearInterval(this.measureTimer)
-      this.measureTimer = null
-    }
-    this.marksBox.stop()
     this.stopCountdown()
   }
 
-  /** 换视频/开关切换后要求重做标；fullscreenchange 也经此刷新。 */
+  /** 换视频/开关切换后要求重做标；fullscreenchange/路由事件也经此刷新。 */
   requestRemesh(): void {
-    this.lastRectKey = ''
-    this.marksBox.requestRemesh()
-    this.measureIfMoved()
+    this.buildMarks()
   }
 
-  private measureGeometry(): void {
-    const video = this.player
-    const container = video ? this.deps.player.findPlayerContainer(video) : null
-    const rect = container?.getBoundingClientRect() ?? video?.getBoundingClientRect()
-    if (!rect || rect.width <= 0 || rect.height <= 0) {
-      ui.overlay.visible = false
-      return
-    }
-    ui.overlay.visible = true
-    ui.overlay.left = rect.left
-    ui.overlay.top = rect.top
-    ui.overlay.width = rect.width
-    ui.overlay.height = rect.height
-    this.buildMarks(container)
-  }
-
-  private buildMarks(container: HTMLElement | null): void {
+  private buildMarks(): void {
     if (!this.pageEnabled || !this.masterEnabled || this.ads.length === 0) {
       ui.marks = []
-      ui.marksBox.visible = false
       return
     }
     const total = this.videoMeta?.duration || this.player?.duration || 0
@@ -505,6 +438,7 @@ export class AdSkipController {
       const clampedLeft = Math.min(leftPct, 99)
       return {
         key,
+        start: ad.start,
         leftPct: clampedLeft,
         widthPct: Math.min(widthPct, 100 - clampedLeft),
         productName: ad.product_name,
@@ -512,28 +446,6 @@ export class AdSkipController {
         done: this.skippedOnce.has(key),
       }
     })
-    this.syncMarksBox()
-  }
-
-  /**
-   * 标记层盒子同步：委托共享的 MarksBoxTracker（广告标记相关性 = ui.marks 非空；
-   * 几何取整/两拍隐藏确认/立即恢复的防闪烁口径见 marks-box.ts）。
-   * 章节标记是另一条独立跟踪器，互不干扰。
-   */
-  private syncMarksBox(): void {
-    this.marksBox.syncNow()
-  }
-
-  private measureIfMoved(): void {
-    const video = this.player
-    const container = video ? this.deps.player.findPlayerContainer(video) : null
-    const rect = container?.getBoundingClientRect() ?? video?.getBoundingClientRect()
-    if (!rect || rect.width <= 0) return
-    const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}`
-    if (key !== this.lastRectKey) {
-      this.lastRectKey = key
-      this.measureGeometry()
-    }
   }
 
   // ---------- 亮暗主题 ----------

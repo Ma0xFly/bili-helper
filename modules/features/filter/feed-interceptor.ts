@@ -1,3 +1,4 @@
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 视频筛选拦截器（主世界运行）：观察推荐/热门/搜索三个 feed 接口的响应（observe-only，
 // 不改响应体），按八维度规则判定，命中的卡片加 class 隐藏。目录 LRU 2000；滚动加载由
 // MutationObserver 重扫（节流 100ms）。过严保护：某批「有普通视频且全被筛掉」连续 3 批 →
@@ -209,7 +210,7 @@ export function createVideoFilterInterceptor(
   let protectionTripped = false
   let styleElement: HTMLStyleElement | null = null
   let noticeElement: HTMLElement | null = null
-  let observer: MutationObserver | null = null
+  let observer: MutationBatch | null = null
   let rescanTimer: number | undefined
 
   const ensureStyle = (): void => {
@@ -267,7 +268,7 @@ export function createVideoFilterInterceptor(
 
   const ensureObserver = (): void => {
     if (observer !== null) return
-    observer = new MutationObserver((records) => {
+    observer = createMutationBatch((records) => {
       const relevant = records.some(
         (record) =>
           record.type === 'childList' ||

@@ -1,3 +1,4 @@
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 无级倍速（Epic4-S4.1/S4.2）：接管播放器原生倍速菜单——预设项隐藏，注入 0.1–5（步进 0.01）
 // 滑杆 + 7 个预设；直接改 HTMLMediaElement（不调 B 站播放器 API）；ratechange 强制回写配置值
 // （外部改速以插件为准，自身写入经 WeakSet 标记不形成回环）；全局一份持久化（跨视频/标签/重启）。
@@ -42,8 +43,8 @@ export function createSteplessRateRuntime(options: {
   let style: HTMLStyleElement | null = null
   let menuTimer: number | undefined
   let menuRetries = 0
-  let menuObserver: MutationObserver | null = null
-  let observer: MutationObserver | null = null
+  let menuObserver: MutationBatch | null = null
+  let observer: MutationBatch | null = null
   let ratechangeHandler: ((event: Event) => void) | null = null
 
   const applyRate = (value: number): void => {
@@ -85,7 +86,7 @@ export function createSteplessRateRuntime(options: {
   /** 菜单懒挂载观察器：B 站倍速菜单常在首次打开时才渲染，等它出现即注入。 */
   const watchForMenu = (): void => {
     if (menuObserver !== null) return
-    menuObserver = new MutationObserver(() => injectMenu())
+    menuObserver = createMutationBatch(() => injectMenu())
     menuObserver.observe(doc.documentElement, { childList: true, subtree: true })
   }
 
@@ -132,7 +133,7 @@ export function createSteplessRateRuntime(options: {
   }
 
   const watchVideos = (): void => {
-    observer = new MutationObserver(() => {
+    observer = createMutationBatch(() => {
       if (isLivePage(doc, hostname)) {
         applyRate(1)
         return

@@ -1,3 +1,4 @@
+import { createMutationBatch, type MutationBatch } from '../shared/mutation-batch'
 // AI 面板落位/浮动 dock 状态机（可注入依赖、可单测，仿 ad-skip-controller）：
 // 三模式——video（/video/* 右栏 up 卡锚点，就绪三重门：整页 load → 评论探针 → 右栏静止，
 // 行为逐字迁移自接线层原版实现）、list（/list/* 或存在左栏列表容器：锚 .playlist-container--right
@@ -123,7 +124,7 @@ export class PanelPlacementController {
   private anchorAt: number | null = null
   private commentsSeen = false
   private quietAt: number | null = null
-  private quietObserver: MutationObserver | null = null
+  private quietObserver: MutationBatch | null = null
   private quietObserved: Element | null = null
   private appMounted = false
 
@@ -333,7 +334,8 @@ export class PanelPlacementController {
   private observeQuietColumn(column: Element): void {
     if (this.quietObserved === column && this.quietObserver) return
     this.quietObserver?.disconnect()
-    this.quietObserver = new MutationObserver(() => {
+    // 微批：右栏高频 childList 变化合并到一次回调，只更新时间戳。
+    this.quietObserver = createMutationBatch(() => {
       this.quietAt = this.deps.now()
     })
     this.quietObserver.observe(column, { childList: true, subtree: true })

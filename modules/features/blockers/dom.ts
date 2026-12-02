@@ -1,3 +1,4 @@
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 卡片拦截器底座（Epic2-S2.1/S2.2 共用）：深度扫描（穿透 shadowRoot）+ MutationObserver
 // 增量捕获 + 批量移除与计数。语义沿旧产物验证过的行为：
 //   - 初始扫描先做（含拦截条数日志），再挂观察器；
@@ -37,7 +38,7 @@ export function createCardBlocker(options: CardBlockerOptions): CardBlocker {
     }
   }
   const removed = new WeakSet<Element>()
-  const observers: MutationObserver[] = []
+  const observers: MutationBatch[] = []
   const pending: Element[] = []
   let scheduled = false
   let running = false
@@ -110,7 +111,7 @@ export function createCardBlocker(options: CardBlockerOptions): CardBlocker {
   }
 
   const attachObserver = (observeRoot: ParentNode): void => {
-    const observer = new MutationObserver((records) => {
+    const observer = createMutationBatch((records) => {
       if (!running) return
       for (const record of records) {
         for (const node of record.addedNodes) {

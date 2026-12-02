@@ -1,3 +1,5 @@
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
+import { subscribeRouteEvents } from '../../shared/route-events'
 // 评论 IP 属地（Epic4-S4.5，主世界）：观察评论接口（/x/v2/reply/wbi/main 与 /x/v2/reply/reply）
 // 收集 mid→属地（去「IP属地：」前缀），在评论组件（多层 Shadow DOM）的用户名元素内追加小标签；
 // 数据缺失不显示占位（已插入的移除）；换视频（oid 变化）清空重注。
@@ -60,8 +62,8 @@ export function createCommentIpRuntime(getDocument: () => Document): {
   const doc = getDocument()
   const locations = new Map<string, string>()
   let currentOid: string | null = null
-  let observer: MutationObserver | null = null
-  let hrefWatcher: number | undefined
+  let observer: MutationBatch | null = null
+  let unsubscribeRoute: (() => void) | null = null
   let lastHref = ''
   let syncTimer: number | undefined
 
@@ -110,17 +112,17 @@ export function createCommentIpRuntime(getDocument: () => Document): {
 
   /** 观察器装配：评论懒加载/翻页触发补标签；SPA 换页清映射。 */
   const start = (): void => {
-    observer = new MutationObserver(() => scheduleSync())
+    observer = createMutationBatch(() => scheduleSync())
     observer.observe(doc, { childList: true, subtree: true })
     lastHref = location.href
-    hrefWatcher = window.setInterval(() => {
-      if (location.href !== lastHref) {
-        lastHref = location.href
-        locations.clear()
-        currentOid = null
-        doc.querySelectorAll(`[${LABEL_ATTR}]`).forEach((el) => el.remove())
-      }
-    }, 1500)
+    // SPA 换页：主世界路由事件即时清理（不再 1.5s 轮询 href）。
+    unsubscribeRoute = subscribeRouteEvents(window, () => {
+      if (location.href === lastHref) return
+      lastHref = location.href
+      locations.clear()
+      currentOid = null
+      doc.querySelectorAll(`[${LABEL_ATTR}]`).forEach((el) => el.remove())
+    })
   }
 
   return {
@@ -154,8 +156,8 @@ export function createCommentIpRuntime(getDocument: () => Document): {
     stop(): void {
       if (syncTimer !== undefined) window.clearTimeout(syncTimer)
       syncTimer = undefined
-      if (hrefWatcher !== undefined) window.clearInterval(hrefWatcher)
-      hrefWatcher = undefined
+      unsubscribeRoute?.()
+      unsubscribeRoute = null
       observer?.disconnect()
       observer = null
       doc.querySelectorAll(`[${LABEL_ATTR}]`).forEach((el) => el.remove())

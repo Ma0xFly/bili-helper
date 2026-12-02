@@ -16,6 +16,7 @@ import { createPromotedVideoBlocker } from '../modules/features/blockers/promote
 import { createLabelVideoBlocker } from '../modules/features/blockers/label-video'
 import { createSteplessRateRuntime } from '../modules/features/enhance/stepless-rate'
 import { createPageDarkRuntime } from '../modules/features/enhance/page-dark'
+import { subscribeRouteEvents } from '../modules/shared/route-events'
 
 /** FeatureConfigMap → 主世界线协议（纯 JSON；函数过不了 postMessage）。 */
 function toInterceptPayload(map: FeatureConfigMap): SerializedFeatureConfigs {
@@ -64,6 +65,9 @@ export default defineContentScript({
       getHref: () => window.location.href,
       setInterval: (handler, ms) => window.setInterval(handler, ms),
       clearInterval: (id) => window.clearInterval(id),
+      // 导航从 1.5s 轮询改为「路由事件即时 + 8s 兜底」（#18 内容脚本收敛）。
+      subscribeNavigation: (listener) => subscribeRouteEvents(window, listener),
+      navFallbackMs: 8_000,
       subscribeConfigChanges: (listener) => {
         const onChange = (
           changes: Record<string, unknown>,
