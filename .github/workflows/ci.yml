@@ -1,5 +1,7 @@
-# 发布门禁（#16）：push 到 main / release/** 与所有 PR 都跑类型检查、单测与生产构建。
+# 发布门禁：push 到 main / release/** 与所有 PR 都跑类型检查、单测与生产构建。
 # 冒烟（pnpm e2e:smoke）依赖真实浏览器与 B 站页面，不进默认 CI，按需本地跑（见 README 开发一节）。
+# 对 release/** 分支与手动触发（workflow_dispatch）的覆盖是对 spec「push main + PR」的有意扩展：
+# 发布分支合并前要在 CI 上留一次绿，不是漏配；改这里时保持 tests/ci-workflow.test.ts 同步。
 name: CI
 
 on:

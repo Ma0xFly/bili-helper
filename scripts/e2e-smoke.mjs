@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 打包扩展冒烟（#16）：一条命令在真实浏览器里加载 `.output/chrome-mv3`，跑 3 条断言——
+// 打包扩展冒烟：一条命令在真实浏览器里加载 `.output/chrome-mv3`，跑 3 条断言——
 //   ① 视频页内容脚本注入（原生一体化 .bhx-marks / 回退浮层 / 影子宿主锚点任一出现，且本扩展控制台无 error）
 //   ② 视频页 AI 面板可见（面板壳 + 骨架或「生成总结」按钮；不触发 AI 请求，零 token）
 //   ③ 设置页切换「AI 去广告」总开关后，从 chrome.storage 读回真值
@@ -176,7 +176,7 @@ const VIDEO_PROBE = `(() => {
     ? Array.from(panelShadow.querySelectorAll('.bh-skeleton')).some((el) => el.getBoundingClientRect().width > 0)
     : false
   return {
-    video: !!document.querySelector('video'),
+    videoPresent: !!document.querySelector('video'),
     title: document.title,
     url: location.href,
     bodyText: (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 2000),
@@ -318,7 +318,9 @@ async function main() {
     }
 
     // 视频元素出现 = 页面真的进了播放页（不是风控/登录/错误页）。
-    const page = await pollEval(VIDEO_PROBE, (value) => value?.video === true, { timeoutMs: 30_000 })
+    const page = await pollEval(VIDEO_PROBE, (value) => value?.videoPresent === true, {
+      timeoutMs: 30_000,
+    })
     const pageEvidence = page.value ?? {}
     const environment = classifyEnvironment(pageEvidence)
     if (environment.unavailable) {

@@ -6,6 +6,7 @@
 // - 控制台只把**本扩展**的 error 判失败：B 站页面自身的网络/风控 error 记证据不判红，
 //   否则门禁会被第三方噪声弄成 flaky；
 // - 设置页开关读回 storage 真值；面板看影子 DOM 里骨架或「生成总结」按钮是否可见。
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   classifyEnvironment,
@@ -319,5 +320,18 @@ describe('classifyEnvironment：页面/网络不可用要明确报环境不可�
     })
     expect(verdict.unavailable).toBe(false)
     expect(verdict.reason).toBeNull()
+  })
+})
+
+describe('冒烟接线：探针键名与判定层必须同键（纯函数单测抓不到这类错位）', () => {
+  const source = readFileSync(new URL('../scripts/e2e-smoke.mjs', import.meta.url), 'utf8')
+
+  it('VIDEO_PROBE 返回 videoPresent；轮询条件与 classifyEnvironment 读同一键', () => {
+    expect(source).toContain("videoPresent: !!document.querySelector('video')")
+    expect(source).toContain('value?.videoPresent === true')
+    expect(source).toContain('classifyEnvironment(pageEvidence)')
+    // 防止退回旧键名：探针给 video、判定读 videoPresent 会让「环境不可用」短路永不生效。
+    expect(source).not.toMatch(/value\?\.video\s*===/)
+    expect(source).not.toContain("    video: !!document.querySelector('video')")
   })
 })
