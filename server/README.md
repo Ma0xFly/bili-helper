@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:8787/ai/health
 # {"ok":true,"service":"bili-helper-ai","version":"0.0.0","configured":true}
 ```
 
-然后在扩展设置页打开「我有自己的服务器」，填 `http://127.0.0.1:8787` 与同一个 token，点「一键体检」应当报绿灯。
+然后在扩展设置页打开「我有自己的服务器」，填 `http://127.0.0.1:8787` 与同一个 token，点服务器卡里的「测试连接」（后台请求 `/ai/health`）应当报绿灯。
 
 > 缺 `AI_API_URL` / `AI_MODEL` 时进程直接拒绝启动并点名缺哪个变量，不会等第一个请求进来才报「还没配置端点」。`AI_API_KEY` 可以为空（本地 Ollama 这类无鉴权端点）。
 

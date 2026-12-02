@@ -268,6 +268,14 @@ AI_API_URL=… AI_MODEL=… AI_SERVER_TOKEN=… node server/dist/server.mjs
 15. **功能组（过滤/增强）**：设置页两个分组开关默认全关——开启「广告视频」后首页广告卡消失且弹窗出现「今日拦截」；开启「无级倍速」后倍速菜单变成滑杆+预设；开启「页面深色跟随浏览器」后浏览器深色时整页变深；每个开关关掉后页面必须回到 B 站原样（无残留 class/样式/节点）。
 16. **服务器模式**（可选）：`pnpm server:build && pnpm server:start` 起服务，设置页打开「我有自己的服务器」填地址与 token → 测试连接绿灯 → 去广告/总结/提问照常；此时词库卡应当提示补录只在浏览器直连时生效。
 
+## 📚 文档
+
+- 领域词汇：[GLOSSARY.md](GLOSSARY.md)——恰饭广告、广告段、注入面、配置方案等术语的唯一叫法；
+- 架构决策：[docs/adr/](docs/adr/)——回答「为什么代码长成这样」，含被取代的旧决策；
+- UX 契约：[docs/ux/DESIGN.md](docs/ux/DESIGN.md)（视觉与交互原则）、[docs/ux/EXPERIENCE.md](docs/ux/EXPERIENCE.md)（旅程、微文案、状态与错误）；
+- 工程约定：[docs/engineering-conventions.md](docs/engineering-conventions.md)；
+- Agent 工作流：[AGENTS.md](AGENTS.md) 与 [docs/agents/](docs/agents/)（issue 追踪、triage 标签、领域文档消费规则）。
+
 ## 📜 许可
 
 待定。
