@@ -186,7 +186,7 @@ pnpm server:build                      # → server/dist/server.mjs（单文件�
 AI_API_URL=… AI_MODEL=… AI_SERVER_TOKEN=… node server/dist/server.mjs
 ```
 
-可选变量：`AI_API_KEY`、`AI_EMBED_BASE_URL` / `AI_EMBED_MODEL` / `AI_EMBED_API_KEY`、`AI_SERVER_HOST`、`AI_SERVER_ORIGIN`（CORS）、`AI_SERVER_STORAGE_FILE`。它复用 `modules/ai` 里同一套 RAG 与提示词，两种模式识别口径一致；不受本机网络与代理影响、Key 不出服务器、向量缓存集中一份。契约与部署注意事项见 [server/README.md](../server/README.md)。
+可选变量：`AI_API_KEY`、`AI_EMBED_BASE_URL` / `AI_EMBED_MODEL` / `AI_EMBED_API_KEY`、`AI_SERVER_HOST`、`AI_SERVER_ORIGIN`（CORS）、`AI_SERVER_STORAGE_FILE`（向量缓存落盘路径，重启命中）、`AI_SERVER_CACHE_MAX_ENTRIES`（向量缓存 LRU 条数上限，默认 200）。它复用 `modules/ai` 里同一套 RAG 与提示词，两种模式识别口径一致；不受本机网络与代理影响、Key 不出服务器、向量缓存集中一份且长期/多用户运行有界。契约与部署注意事项见 [server/README.md](../server/README.md)。
 
 ## 明确不做
 
