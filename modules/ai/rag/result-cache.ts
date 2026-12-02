@@ -6,6 +6,7 @@
 import type { AiSettings } from '../../settings'
 import { resolveDetectEndpoint, resolveEmbeddingEndpoint } from '../../settings'
 import type { AdSegment, AdSource, DetectMeta } from '../port'
+import { browser } from '../../shared/browser'
 import { corpusContentHash } from './corpus'
 import { effectiveCorpusDetailed } from './user-corpus'
 
@@ -79,7 +80,7 @@ export async function readDetectCache(
 ): Promise<DetectCacheEntry | null> {
   try {
     const key = detectCacheKey(bvid, cid)
-    const result = await chrome.storage.local.get(key)
+    const result = await browser.storage.local.get(key)
     const entry = result[key]
     if (!isCacheEntry(entry) || entry.fingerprint !== fingerprint) return null
     return entry
@@ -96,12 +97,12 @@ export async function writeDetectCache(
 ): Promise<void> {
   const record: DetectCacheEntry = { ...entry, savedAt: Date.now() }
   try {
-    await chrome.storage.local.set({ [detectCacheKey(bvid, cid)]: record })
+    await browser.storage.local.set({ [detectCacheKey(bvid, cid)]: record })
   } catch {
     return
   }
   try {
-    const all = await chrome.storage.local.get(null)
+    const all = await browser.storage.local.get(null)
     const keyed: { key: string; savedAt: number }[] = []
     for (const [key, value] of Object.entries(all)) {
       if (!key.startsWith(DETECT_CACHE_PREFIX)) continue
@@ -111,7 +112,7 @@ export async function writeDetectCache(
     if (keyed.length <= DETECT_CACHE_MAX_ENTRIES) return
     keyed.sort((a, b) => a.savedAt - b.savedAt)
     const stale = keyed.slice(0, keyed.length - DETECT_CACHE_MAX_ENTRIES).map((item) => item.key)
-    if (stale.length > 0) await chrome.storage.local.remove(stale)
+    if (stale.length > 0) await browser.storage.local.remove(stale)
   } catch {
     // 淘汰失败静默
   }
@@ -120,9 +121,9 @@ export async function writeDetectCache(
 /** 清空检测结果缓存（排障用）。 */
 export async function clearDetectCache(): Promise<void> {
   try {
-    const all = await chrome.storage.local.get(null)
+    const all = await browser.storage.local.get(null)
     const keys = Object.keys(all).filter((key) => key.startsWith(DETECT_CACHE_PREFIX))
-    if (keys.length > 0) await chrome.storage.local.remove(keys)
+    if (keys.length > 0) await browser.storage.local.remove(keys)
   } catch {
     // 清空失败静默
   }

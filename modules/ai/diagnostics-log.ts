@@ -1,10 +1,11 @@
 // AI 失败记录（诊断控制台的数据源）：总结/提问/去广告/探测失败时把
-// kind、文案、原始响应摘录落 chrome.storage.local（环形 20 条，最新在前）。
+// kind、文案、原始响应摘录落 browser.storage.local（环形 20 条，最新在前）。
 // 红线：绝不落 API Key/Token（本层接触不到也存不进）；端点只存 baseUrl
 // （本就不含凭据）；原始响应是模型自己的回答文本，截 400 字防止爆存储。
 // 消费方：设置页「诊断记录」卡片，直观看错在哪一层（网络/鉴权/格式）。
 
 import type { AiErrorKind } from '../shared/error'
+import { browser } from '../shared/browser'
 
 const STORAGE_KEY = 'aiFailureLog'
 /** 环形上限：够回看一次排障会话，又不至于把 storage.local 变成日志倾倒场。 */
@@ -49,7 +50,7 @@ function isEntry(value: unknown): value is AiFailureEntry {
 
 /** 读最近失败（最新在前）；存储缺失/形状不符回空数组，排障入口永不抛错。 */
 export async function readAiFailures(): Promise<AiFailureEntry[]> {
-  const result = await chrome.storage.local.get({ [STORAGE_KEY]: [] })
+  const result = await browser.storage.local.get({ [STORAGE_KEY]: [] })
   const list = (result as Record<string, unknown>)[STORAGE_KEY]
   if (!Array.isArray(list)) return []
   return list.filter(isEntry).slice(0, ENTRY_LIMIT)
@@ -59,7 +60,7 @@ export async function readAiFailures(): Promise<AiFailureEntry[]> {
 export async function recordAiFailure(entry: AiFailureEntry): Promise<void> {
   try {
     const current = await readAiFailures()
-    await chrome.storage.local.set({
+    await browser.storage.local.set({
       [STORAGE_KEY]: [sanitizeEntry(entry), ...current].slice(0, ENTRY_LIMIT),
     })
   } catch {
@@ -68,7 +69,7 @@ export async function recordAiFailure(entry: AiFailureEntry): Promise<void> {
 }
 
 export async function clearAiFailures(): Promise<void> {
-  await chrome.storage.local.set({ [STORAGE_KEY]: [] })
+  await browser.storage.local.set({ [STORAGE_KEY]: [] })
 }
 
 // ---------- 去广告开销记录（成本可观测） ----------
@@ -105,7 +106,7 @@ function isCostEntry(value: unknown): value is DetectCostEntry {
 /** 读最近检测开销（最新在前）；读失败回空数组。 */
 export async function readDetectCosts(): Promise<DetectCostEntry[]> {
   try {
-    const result = await chrome.storage.local.get({ [COST_KEY]: [] })
+    const result = await browser.storage.local.get({ [COST_KEY]: [] })
     const list = (result as Record<string, unknown>)[COST_KEY]
     if (!Array.isArray(list)) return []
     return list.filter(isCostEntry).slice(0, COST_LIMIT)
@@ -129,7 +130,7 @@ export async function recordDetectCost(entry: DetectCostEntry): Promise<void> {
   }
   try {
     const current = await readDetectCosts()
-    await chrome.storage.local.set({
+    await browser.storage.local.set({
       [COST_KEY]: [sanitized, ...current].slice(0, COST_LIMIT),
     })
   } catch {
