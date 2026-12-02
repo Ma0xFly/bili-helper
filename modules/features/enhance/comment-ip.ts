@@ -1,9 +1,9 @@
-import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
-import { subscribeRouteEvents } from '../../shared/route-events'
 // 评论 IP 属地（Epic4-S4.5，主世界）：观察评论接口（/x/v2/reply/wbi/main 与 /x/v2/reply/reply）
 // 收集 mid→属地（去「IP属地：」前缀），在评论组件（多层 Shadow DOM）的用户名元素内追加小标签；
 // 数据缺失不显示占位（已插入的移除）；换视频（oid 变化）清空重注。
 
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
+import { subscribeRouteEvents } from '../../shared/route-events'
 import type { InterceptorFactoryRegistration } from '../intercept/runtime'
 
 const NAME_SELECTOR = '#user-name[data-user-profile-id]'

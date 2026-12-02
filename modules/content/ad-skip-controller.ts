@@ -410,7 +410,7 @@ export class AdSkipController {
     this.player = video
     video.addEventListener('timeupdate', this.onTick)
     // 标记几何（浮层/原生条）由站点层的 overlay 几何同步 + 事件驱动更新，
-    // 控制器只维护「有哪些广告段」的数据（#18：去掉 2s 几何测量与标记盒轮询）。
+    // 控制器只维护「有哪些广告段」的数据（几何测量与标记盒轮询已收敛到站点层事件）。
     this.buildMarks()
   }
 

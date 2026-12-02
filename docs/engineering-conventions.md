@@ -19,6 +19,8 @@
 
 依赖方向：入口 → 能力 → 共享工具；`modules/` 不得反向 import `entrypoints/`；AI 后端适配器只依赖端口契约与 settings。
 
+扩展 API 的取用边界：`modules/` 一律经 `modules/shared/browser`（延迟解析的 browser 代理，Node 服务端也能共用），不直接 `import { browser } from 'wxt/browser'`，更不碰 `chrome.*`；`entrypoints/` 是装配层，可以直接 `import` `wxt/browser`（content/background 现有写法），但不直接读 `chrome.*`。`tests/no-direct-chrome.test.ts` 扫描两层的 `chrome.*` 字面量，共享代理是唯一白名单；新增例外先改测试再改代码。
+
 ## 数据与时间
 
 - 广告段、字幕、总结片段时间一律用**秒（number）**；只有 UI 层才格式化为 `HH:MM:SS`。
@@ -45,11 +47,13 @@
 
 - 每个改动至少跑：`pnpm test`、`pnpm typecheck`、`pnpm build`。
 - push 与 PR 由 CI（`.github/workflows/ci.yml`）跑同样三条；打包扩展冒烟 `pnpm e2e:smoke` 在真实浏览器加载 `.output/chrome-mv3` 跑 3 条断言，依赖 B 站页面与网络，本地按需跑、不进 CI，失败证据写 `.output/smoke/`。
+- CI 除 spec 要求的 `push main` + PR 外，还覆盖 `release/**` 与 `workflow_dispatch`：发布分支合并前要在 CI 上留一次绿，这是有意扩展（见 `ci.yml` 头注释），不是 spec 漂移。
 - 纯逻辑（选择器、判定、归一化、prompt 装配）必须有单测；真实 DOM 行为（注入、SPA 切换、全屏重挂载）在浏览器里手测。
 - **单测/E2E 全绿 ≠ 可用**：UI 与注入相关改动要在真实登录环境看截图、走一遍 README 的验收清单。
 
 ## 依赖与 peer 治理
 
+- `@types/chrome` 保留（`devDependencies`，只提供类型、不进 bundle）：`tsconfig.json` 的 `compilerOptions.types` 显式包含 `chrome`，入口与大量单测用 `chrome.*` 全局类型（storage mock、扩展 API 类型）；去掉它会让这些文件退回 `any` 或需要自写声明。业务运行时依赖仍只有 `vue` / `marked` / `dompurify` 三个，类型包不改变这一点。
 - 安装/升级统一用 pnpm 11；pnpm 的 settings 写在 `pnpm-workspace.yaml`（pnpm 11 的配置入口），不写 package.json 的 `pnpm` 字段。
 - `autoInstallPeers: false`：peer 依赖必须显式声明。构建/测试所需 peer（vite、vue、@vitejs/plugin-vue 等）已在 `devDependencies`；关掉自动补装后依赖面完全由 package.json 决定，升级时不会悄悄多出未声明的包。新增工具若缺 peer，把它装进 `devDependencies`，不要打开自动安装。
 - `unocss` 固定 `66.9.2`（最后一个没有 devframes 服务端链的版本）：66.10.0 起 `@unocss/vite` 依赖的 `@unocss/inspector` 硬依赖 `devframe` → `h3` → `srvx`，以及 `@modelcontextprotocol/server`、`@vitejs/devtools-kit` 等服务端/devtools 包，对浏览器扩展都是无关依赖。扩展不用 UnoCSS inspector，所以停在 66.9.2；inspector 自身的 `sirv` 等小型直依赖仍会安装，属构建链必需，不在清理范围。

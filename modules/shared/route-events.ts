@@ -1,4 +1,4 @@
-// SPA 路由事件（内容脚本收敛 #18）：B 站站内路由走 history.pushState/replaceState，
+// SPA 路由事件：B 站站内路由走 history.pushState/replaceState，
 // 不会触发 navigator 导航事件，也不能靠 1.5s 轮询发现。主世界入口
 // （entrypoints/intercept.content.ts，document_start）patch history 后在页面 window 上
 // 广播一个无 detail 的 DOM 事件；隔离世界入口监听该事件后立即做站点检查。

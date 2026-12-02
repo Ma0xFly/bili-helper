@@ -66,7 +66,7 @@ export default defineContentScript({
       getHref: () => window.location.href,
       setInterval: (handler, ms) => window.setInterval(handler, ms),
       clearInterval: (id) => window.clearInterval(id),
-      // 导航从 1.5s 轮询改为「路由事件即时 + 8s 兜底」（#18 内容脚本收敛）。
+      // 导航从 1.5s 轮询改为「路由事件即时 + 8s 兜底」。
       subscribeNavigation: (listener) => subscribeRouteEvents(window, listener),
       navFallbackMs: 8_000,
       subscribeConfigChanges: (listener) => {

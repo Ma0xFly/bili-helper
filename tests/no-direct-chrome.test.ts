@@ -1,4 +1,4 @@
-// 运行时 API 统一防回归（ticket #19 / 源 #9）：modules/ 与 entrypoints/ 的非测试源码
+// 运行时 API 统一防回归：modules/ 与 entrypoints/ 的非测试源码
 // 不得直接调用 chrome.*，只能经 modules/shared/browser（扩展端等价 wxt/browser）或
 // entrypoints 里既有的 wxt/browser 入口。扫描先剥注释再断言：注释/文档里提到 chrome 不算违规；
 // 唯一白名单是 shared/browser.ts 自己——它负责 Node（转发服务端）场景的 globalThis.chrome 回退。

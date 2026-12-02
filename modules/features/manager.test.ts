@@ -180,7 +180,7 @@ describe('FeatureManager', () => {
   })
 })
 
-describe('FeatureManager 导航订阅（#18：事件驱动替代高频导航节拍）', () => {
+describe('FeatureManager 导航订阅（事件驱动替代高频导航节拍）', () => {
   function makeNavigableHarness(initialHref: string) {
     let href = initialHref
     const configs: FeatureConfigMap = JSON.parse(JSON.stringify(DEFAULT_DUMMY_CONFIGS))

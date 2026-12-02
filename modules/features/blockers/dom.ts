@@ -1,4 +1,3 @@
-import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 卡片拦截器底座（Epic2-S2.1/S2.2 共用）：深度扫描（穿透 shadowRoot）+ MutationObserver
 // 增量捕获 + 批量移除与计数。语义沿旧产物验证过的行为：
 //   - 初始扫描先做（含拦截条数日志），再挂观察器；
@@ -6,6 +5,7 @@ import { createMutationBatch, type MutationBatch } from '../../shared/mutation-b
 //   - Shadow DOM 内的卡片同样命中（B 站评论等组件是 Web Component，首页卡片部分场景也在影子树里）；
 //   - 移除是不可逆的：stop 只停观察器，已删卡片不回溯恢复（重进页面即原样）。
 
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 export interface CardBlockerOptions {
   /** 观察根（默认 document.body；测试注入容器）。 */
   root?: ParentNode

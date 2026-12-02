@@ -1,9 +1,9 @@
-import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 无级倍速（Epic4-S4.1/S4.2）：接管播放器原生倍速菜单——预设项隐藏，注入 0.1–5（步进 0.01）
 // 滑杆 + 7 个预设；直接改 HTMLMediaElement（不调 B 站播放器 API）；ratechange 强制回写配置值
 // （外部改速以插件为准，自身写入经 WeakSet 标记不形成回环）；全局一份持久化（跨视频/标签/重启）。
 // 直播间不生效（hostname 或 .live-room-app 判定，进入直播间恢复 1x）；停止恢复 1x 并移除 UI。
 
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 import { readFeatureConfig, writeFeatureConfig } from '../config'
 
 export const RATE_PRESETS = [3, 2, 1.5, 1.25, 1, 0.75, 0.5] as const

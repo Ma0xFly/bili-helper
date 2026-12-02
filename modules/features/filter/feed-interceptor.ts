@@ -1,4 +1,3 @@
-import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 // 视频筛选拦截器（主世界运行）：观察推荐/热门/搜索三个 feed 接口的响应（observe-only，
 // 不改响应体），按八维度规则判定，命中的卡片加 class 隐藏。目录 LRU 2000；滚动加载由
 // MutationObserver 重扫（节流 100ms）。过严保护：某批「有普通视频且全被筛掉」连续 3 批 →
@@ -10,6 +9,7 @@ import { createMutationBatch, type MutationBatch } from '../../shared/mutation-b
 // processBatch 与规则引擎只面对归一后的 FeedItem。拦截明细经 postMessage 回传隔离侧
 //（主世界没有 chrome.storage），隔离侧落 storage 供设置页展示。
 
+import { createMutationBatch, type MutationBatch } from '../../shared/mutation-batch'
 import type { NetworkInterceptor } from '../intercept/protocol'
 import type { InterceptorFactoryRegistration } from '../intercept/runtime'
 import { pushFilterLogEvent } from '../intercept/protocol'
