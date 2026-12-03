@@ -253,12 +253,12 @@ describe('SummaryTab（总结交互）', () => {
     expect(panelActivity.summaryStatus).toBe('done')
     expect(wrapper.find('.bh-markdown').text()).toContain('一段话总结')
 
-    const items = wrapper.findAll('.bh-seg-item')
+    const items = wrapper.findAll('.bh-hl')
     expect(items).toHaveLength(3)
     // 广告段：粉色「广告」标签 + 区间提示。
     expect(items[1]!.text()).toContain('广告')
     expect(items[1]!.text()).toContain('恰饭段：某会员推广（至 00:00:40）')
-    expect(items[0]!.find('.bh-seg-ad').exists()).toBe(false)
+    expect(items[0]!.find('.bh-hl-ad').exists()).toBe(false)
 
     // 当前播放段高亮：currentTime 落在第二段。
     ui.currentTime = 30
@@ -266,12 +266,12 @@ describe('SummaryTab（总结交互）', () => {
     expect(items[1]!.classes()).toContain('current')
     expect(items[0]!.classes()).not.toContain('current')
 
-    // 点击分段 → 跳到 start。
-    await items[1]!.trigger('click')
+    // 点击组头时间码 → 跳到 start（箭头只管折叠，不占时间码）。
+    await items[1]!.find('.bh-hl-time').trigger('click')
     expect(panelActions.seek).toHaveBeenCalledWith(20)
   })
 
-  it('每段小结（digest）：有则渲染在标题下方，无则不渲染（旧输出兼容）', async () => {
+  it('每段小结（digest）：有则渲染在组头下方，无则不渲染（旧输出兼容）', async () => {
     panel.session = makeSession()
     panelActions.summarize = vi.fn(async () => ({
       summary: 's',
@@ -284,27 +284,29 @@ describe('SummaryTab（总结交互）', () => {
     await wrapper.find('.bh-btn-primary').trigger('click')
     await flushPromises()
 
-    const digests = wrapper.findAll('.bh-seg-digest')
+    const digests = wrapper.findAll('.bh-hl-digest')
     expect(digests).toHaveLength(1)
     expect(digests[0]!.text()).toBe('介绍背景与评测方法。')
   })
 
-  it('长总结默认折叠：超 500 字出现「展开全文」，点击切换 clamped；短文不出现开关', async () => {
+  it('摘要默认只露首段（一句话总结）：「展开全文」看完整正文；单段短文不出现开关', async () => {
     panel.session = makeSession()
     panelActions.summarize = vi.fn(async () => ({
-      summary: '长'.repeat(600),
+      summary: '一句话总结：本期讲了三件事。\n\n## 核心要点\n\n- 要点一\n- 要点二',
       segments: [],
     }))
     const wrapper = mount(SummaryTab)
     await wrapper.find('.bh-btn-primary').trigger('click')
     await flushPromises()
 
-    const body = wrapper.find('.bh-summary-body')
-    expect(body.classes()).toContain('clamped')
+    expect(wrapper.find('.bh-markdown').text()).toContain('一句话总结：本期讲了三件事')
+    expect(wrapper.find('.bh-markdown').text()).not.toContain('要点一')
     expect(wrapper.find('.bh-summary-toggle').text()).toBe('展开全文')
     await wrapper.find('.bh-summary-toggle').trigger('click')
-    expect(body.classes()).not.toContain('clamped')
-    expect(wrapper.find('.bh-summary-toggle').text()).toBe('收起正文')
+    expect(wrapper.find('.bh-markdown').text()).toContain('要点一')
+    expect(wrapper.find('.bh-summary-toggle').text()).toBe('收起全文')
+    await wrapper.find('.bh-summary-toggle').trigger('click')
+    expect(wrapper.find('.bh-markdown').text()).not.toContain('要点一')
 
     await wrapper.unmount()
     panelActions.summarize = vi.fn(async () => ({ summary: '短总结', segments: [] }))
@@ -314,7 +316,7 @@ describe('SummaryTab（总结交互）', () => {
     expect(short.find('.bh-summary-toggle').exists()).toBe(false)
   })
 
-  it('段内要点（子段）：默认折叠，展开后按 mm:ss 渲染且 time chip 点击跳播；无要点段无开关', async () => {
+  it('亮点：分组默认全展开，组头/条目时间码跳播；箭头折叠组内要点；无要点组无箭头', async () => {
     panel.session = makeSession()
     panelActions.summarize = vi.fn(async () => ({
       summary: 's',
@@ -336,23 +338,27 @@ describe('SummaryTab（总结交互）', () => {
     await wrapper.find('.bh-btn-primary').trigger('click')
     await flushPromises()
 
-    // 默认折叠：要点列表不渲染；只有带要点的段有开关。
-    expect(wrapper.findAll('.bh-seg-points')).toHaveLength(0)
-    expect(wrapper.findAll('.bh-seg-toggle')).toHaveLength(1)
-    expect(wrapper.find('.bh-seg-all').text()).toBe('展开全部要点')
-
-    await wrapper.find('.bh-seg-toggle').trigger('click')
-    const points = wrapper.findAll('.bh-seg-points li')
+    const groups = wrapper.findAll('.bh-hl')
+    expect(groups).toHaveLength(2)
+    // 默认全展开：要点直接可见；只有带要点的组有箭头。
+    expect(wrapper.findAll('.bh-hl-points')).toHaveLength(1)
+    expect(wrapper.findAll('.bh-hl-toggle')).toHaveLength(1)
+    const points = wrapper.findAll('.bh-hl-points li')
     expect(points).toHaveLength(2)
     expect(points[0]!.text()).toContain('01:05')
     expect(points[0]!.text()).toContain('第一个要点')
+
+    // 组头时间码与条目时间码都跳播。
+    await groups[0]!.find('.bh-hl-time').trigger('click')
+    expect(panelActions.seek).toHaveBeenCalledWith(0)
     await points[1]!.find('.bh-point-time').trigger('click')
     expect(panelActions.seek).toHaveBeenCalledWith(130)
 
-    // 全部展开 → 再点收起。
-    expect(wrapper.find('.bh-seg-all').text()).toBe('收起全部要点')
-    await wrapper.find('.bh-seg-all').trigger('click')
-    expect(wrapper.findAll('.bh-seg-points')).toHaveLength(0)
+    // 箭头只折叠组内要点。
+    expect(wrapper.find('.bh-hl-toggle').attributes('aria-expanded')).toBe('true')
+    await wrapper.find('.bh-hl-toggle').trigger('click')
+    expect(wrapper.findAll('.bh-hl-points')).toHaveLength(0)
+    expect(wrapper.find('.bh-hl-toggle').attributes('aria-expanded')).toBe('false')
   })
 
   it('AI 输出带危险 HTML：marked 渲染后经 dompurify 清洗', async () => {

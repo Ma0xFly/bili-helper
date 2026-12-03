@@ -13,6 +13,7 @@ import {
   formatPanelTimestamp,
   mergeSegmentsWithAds,
   panelErrorCopy,
+  splitSummaryLead,
 } from '../../../../modules/ai/panel-logic'
 import type { PanelSegment } from '../../../../modules/ai/panel-logic'
 import { extractCorpusCandidates } from '../../../../modules/ai/corpus-candidates'
@@ -45,37 +46,26 @@ const errorCopy = computed(() =>
 
 const cleanedSummary = computed(() => (result.value ? renderMarkdown(result.value.summary) : ''))
 
-// ---------- 长文折叠与段内要点（子段）展开状态 ----------
-/** 正文超过该字数默认折叠（约一屏），避免知识类长视频的总结一屏全是字。 */
-const SUMMARY_LONG_CHARS = 500
-const summaryIsLong = computed(() => (result.value?.summary.length ?? 0) > SUMMARY_LONG_CHARS)
-const summaryOpen = ref(false)
-/** 段内要点按段索引记录展开态；生成新结果时清空（默认只看章节与小结）。 */
-const openPoints = ref<Set<number>>(new Set())
-const hasPoints = computed(() => segments.value.some((segment) => (segment.points?.length ?? 0) > 0))
-const allPointsOpen = computed(() =>
-  segments.value.every(
-    (segment, index) => (segment.points?.length ?? 0) === 0 || openPoints.value.has(index),
-  ),
+// ---------- 摘要折叠：默认只显示首段（一句话总结），其余走「展开全文」 ----------
+const summaryParts = computed(() => splitSummaryLead(result.value?.summary ?? ''))
+const summaryExpanded = ref(false)
+const summaryHasMore = computed(() => summaryParts.value.rest !== '')
+const cleanedSummaryLead = computed(() =>
+  result.value ? renderMarkdown(summaryParts.value.lead) : '',
 )
 
-function togglePoints(index: number): void {
-  const next = new Set(openPoints.value)
+// ---------- 亮点：分组默认全展开，箭头只折叠组内要点 ----------
+const collapsedGroups = ref<Set<number>>(new Set())
+
+function toggleGroup(index: number): void {
+  const next = new Set(collapsedGroups.value)
   if (next.has(index)) next.delete(index)
   else next.add(index)
-  openPoints.value = next
+  collapsedGroups.value = next
 }
 
-function toggleAllPoints(): void {
-  if (allPointsOpen.value) {
-    openPoints.value = new Set()
-    return
-  }
-  const all = new Set<number>()
-  segments.value.forEach((segment, index) => {
-    if ((segment.points?.length ?? 0) > 0) all.add(index)
-  })
-  openPoints.value = all
+function isGroupCollapsed(index: number): boolean {
+  return collapsedGroups.value.has(index)
 }
 
 /** 要点时间码用 mm:ss（仅超长视频保留小时位），和分段标题的完整时间码区分。 */
@@ -110,8 +100,8 @@ async function generate(): Promise<void> {
     const generated = await panelActions.summarize({ video, subtitles, danmaku, signal })
     if (signal.aborted) return
     result.value = generated
-    summaryOpen.value = false
-    openPoints.value = new Set()
+    summaryExpanded.value = false
+    collapsedGroups.value = new Set()
     // 时间线镜像进共享状态：章节接线层监听它 → 持久化缓存 + 与官方看点合并上进度条。
     ui.summarySegments = generated.segments
     ownsGeneration = false
@@ -252,62 +242,71 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- 完成态：Markdown 正文（长文默认折叠） + 分段时间线（段内要点可展开） -->
+    <!-- 完成态：摘要（默认只露一句话总结，展开看全文） + 亮点（分组可折叠、默认全展开） -->
     <template v-else-if="result">
       <div class="bh-card">
-        <div class="bh-summary-body" :class="{ clamped: summaryIsLong && !summaryOpen }">
+        <div class="bh-summary-body">
           <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->
-          <div class="bh-markdown" v-html="cleanedSummary"></div>
+          <div class="bh-markdown" v-html="summaryExpanded ? cleanedSummary : cleanedSummaryLead"></div>
         </div>
         <button
-          v-if="summaryIsLong"
+          v-if="summaryHasMore"
           type="button"
           class="bh-link bh-summary-toggle"
-          :aria-expanded="summaryOpen"
-          @click="summaryOpen = !summaryOpen"
+          :aria-expanded="summaryExpanded"
+          @click="summaryExpanded = !summaryExpanded"
         >
-          {{ summaryOpen ? '收起正文' : '展开全文' }}
+          {{ summaryExpanded ? '收起全文' : '展开全文' }}
         </button>
       </div>
       <template v-if="segments.length > 0">
         <h3 class="bh-sum-h">
-          <span>视频分段</span>
-          <button v-if="hasPoints" type="button" class="bh-link bh-seg-all" @click="toggleAllPoints">
-            {{ allPointsOpen ? '收起全部要点' : '展开全部要点' }}
-          </button>
+          <span>亮点</span>
         </h3>
-        <ol class="bh-seg-list">
-          <li v-for="(segment, index) in segments" :key="`${segment.start}-${index}`">
-            <div class="bh-seg-row">
+        <div class="bh-hl-list">
+          <section
+            v-for="(segment, index) in segments"
+            :key="`${segment.start}-${index}`"
+            class="bh-hl"
+            :class="{ current: isCurrent(segment) }"
+            :style="{ animationDelay: `${Math.min(index * 40, 480)}ms` }"
+          >
+            <div class="bh-hl-head">
               <button
                 type="button"
-                class="bh-seg-item"
-                :class="{ current: isCurrent(segment) }"
-                :style="{ animationDelay: `${Math.min(index * 40, 480)}ms` }"
+                class="bh-hl-time"
                 :aria-label="`跳到 ${formatPanelTimestamp(segment.start)}：${segment.label}`"
                 @click="seekSegment(segment)"
               >
-                <span class="bh-seg-time">{{ formatPanelTimestamp(segment.start) }}</span>
-                <span class="bh-seg-body">
-                  <span class="bh-seg-label">
-                    {{ segment.isAd ? adSegmentLabel(segment.label, segment.end) : segment.label }}
-                  </span>
-                  <span v-if="segment.digest" class="bh-seg-digest">{{ segment.digest }}</span>
-                </span>
-                <span v-if="segment.isAd" class="bh-seg-ad">广告</span>
+                {{ formatPanelTimestamp(segment.start) }}
               </button>
+              <span class="bh-hl-label">
+                {{ segment.isAd ? adSegmentLabel(segment.label, segment.end) : segment.label }}
+              </span>
+              <span v-if="segment.isAd" class="bh-hl-ad">广告</span>
               <button
                 v-if="(segment.points?.length ?? 0) > 0"
                 type="button"
-                class="bh-seg-toggle"
-                :aria-expanded="openPoints.has(index)"
-                :aria-label="`${openPoints.has(index) ? '收起' : '展开'}「${segment.label}」的 ${segment.points?.length ?? 0} 条要点`"
-                @click="togglePoints(index)"
+                class="bh-hl-toggle"
+                :aria-expanded="!isGroupCollapsed(index)"
+                :aria-label="`${isGroupCollapsed(index) ? '展开' : '收起'}「${segment.label}」的 ${segment.points?.length ?? 0} 条要点`"
+                @click="toggleGroup(index)"
               >
-                <span class="bh-chevron" :class="{ open: openPoints.has(index) }" aria-hidden="true" />
+                <span class="bh-chevron" :class="{ open: !isGroupCollapsed(index) }" aria-hidden="true" />
               </button>
             </div>
-            <ul v-if="openPoints.has(index) && (segment.points?.length ?? 0) > 0" class="bh-seg-points">
+            <p v-if="segment.digest" class="bh-hl-digest">{{ segment.digest }}</p>
+            <div v-if="segment.isAd && brandWordFor(segment) !== ''" class="bh-hl-actions">
+              <button
+                type="button"
+                class="bh-hl-brand"
+                :aria-label="`把 ${brandWordFor(segment)} 补录进广告词库`"
+                @click="saveBrandWord(segment)"
+              >
+                品牌词入库
+              </button>
+            </div>
+            <ul v-if="!isGroupCollapsed(index) && (segment.points?.length ?? 0) > 0" class="bh-hl-points">
               <li v-for="point in segment.points ?? []" :key="`${point.start}-${point.text}`">
                 <button
                   type="button"
@@ -320,17 +319,8 @@ onBeforeUnmount(() => {
                 <span class="bh-point-text">{{ point.text }}</span>
               </li>
             </ul>
-            <button
-              v-if="segment.isAd && brandWordFor(segment) !== ''"
-              type="button"
-              class="bh-seg-brand"
-              :aria-label="`把 ${brandWordFor(segment)} 补录进广告词库`"
-              @click="saveBrandWord(segment)"
-            >
-              品牌词入库
-            </button>
-          </li>
-        </ol>
+          </section>
+        </div>
       </template>
     </template>
 

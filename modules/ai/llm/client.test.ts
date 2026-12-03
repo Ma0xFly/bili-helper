@@ -315,6 +315,98 @@ describe('chatCompletionStream（SSE 流式）', () => {
     expect(usage).toBeUndefined() // 去掉扩展字段的端点不回 usage：如实缺省。
   })
 
+  it('reasoning_effort 随参数下发；不传时不出现（提问/去广告维持端点默认思考策略）', async () => {
+    const fetchMock = streamFetch(['data: {"choices":[{"delta":{"content":"好"}}]}', 'data: [DONE]'])
+    vi.stubGlobal('fetch', fetchMock)
+    await chatCompletionStream({
+      endpoint: ENDPOINT,
+      messages: MESSAGES,
+      onChunk: () => {},
+      reasoningEffort: 'none',
+    })
+    const withReasoning = JSON.parse(String(fetchCall(fetchMock).init?.body)) as Record<string, unknown>
+    expect(withReasoning.reasoning_effort).toBe('none')
+
+    const plainFetch = streamFetch(['data: {"choices":[{"delta":{"content":"好"}}]}', 'data: [DONE]'])
+    vi.stubGlobal('fetch', plainFetch)
+    await chatCompletionStream({ endpoint: ENDPOINT, messages: MESSAGES, onChunk: () => {} })
+    const plainBody = JSON.parse(String(fetchCall(plainFetch).init?.body)) as Record<string, unknown>
+    expect(plainBody).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('网关不认 reasoning_effort（400 指名）→ 去掉重试，usage 扩展仍保留', async () => {
+    let sawRejected = false
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      const body = String(init?.body ?? '')
+      if (body.includes('reasoning_effort')) {
+        sawRejected = true
+        return new Response('{"error":{"message":"Unknown parameter: reasoning_effort"}}', {
+          status: 400,
+        })
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"关思考失败也能用"}}]}',
+        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4}}',
+        'data: [DONE]',
+      ])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { content, usage } = await chatCompletionStream({
+      endpoint: ENDPOINT,
+      messages: MESSAGES,
+      onChunk: () => {},
+      reasoningEffort: 'none',
+    })
+    expect(sawRejected).toBe(true)
+    expect(content).toBe('关思考失败也能用')
+    expect(usage).toEqual({ input: 10, output: 4 })
+    const retryBody = JSON.parse(String(fetchCall(fetchMock, 1).init?.body)) as Record<string, unknown>
+    expect(retryBody).not.toHaveProperty('reasoning_effort')
+    expect(retryBody.stream_options).toEqual({ include_usage: true })
+  })
+
+  it('400 同时指名两个扩展字段 → 一次重试就去掉 stream_options 与 reasoning_effort', async () => {
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      const body = String(init?.body ?? '')
+      if (body.includes('stream_options')) {
+        return new Response(
+          '{"error":{"message":"Unsupported: stream_options, reasoning_effort"}}',
+          { status: 400 },
+        )
+      }
+      return sseResponse(['data: {"choices":[{"delta":{"content":"都去掉"}}]}', 'data: [DONE]'])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { content } = await chatCompletionStream({
+      endpoint: ENDPOINT,
+      messages: MESSAGES,
+      onChunk: () => {},
+      reasoningEffort: 'none',
+    })
+    expect(content).toBe('都去掉')
+    const finalBody = JSON.parse(String(fetchCall(fetchMock, 1).init?.body)) as Record<string, unknown>
+    expect(finalBody).not.toHaveProperty('stream_options')
+    expect(finalBody).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('Anthropic 协议不下发 reasoning_effort（thinking 默认关闭，不引入 OpenAI 专属字段）', async () => {
+    const fetchMock = streamFetch([
+      'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"答"}}',
+      'data: {"type":"message_stop"}',
+    ])
+    vi.stubGlobal('fetch', fetchMock)
+    const { content } = await chatCompletionStream({
+      endpoint: { ...ENDPOINT, format: 'anthropic' },
+      messages: MESSAGES,
+      onChunk: () => {},
+      reasoningEffort: 'none',
+    })
+    expect(content).toBe('答')
+    const body = JSON.parse(String(fetchCall(fetchMock).init?.body)) as Record<string, unknown>
+    expect(body).not.toHaveProperty('reasoning_effort')
+  })
+
+
   it('Anthropic 流式：message_start 带输入用量、message_delta 带累计输出 → 返回用量', async () => {
     vi.stubGlobal(
       'fetch',

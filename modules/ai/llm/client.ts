@@ -36,8 +36,16 @@ export interface ChatCompletionResult {
   usage?: TokenUsage
 }
 
+/** 推理模型的思考强度（OpenAI 兼容 reasoning_effort）；none = 关思考换延迟。 */
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high'
+
 export interface ChatCompletionStreamParams extends ChatCompletionParams {
   onChunk: (chunk: string) => void
+  /**
+   * 仅 OpenAI 兼容协议下发 `reasoning_effort`；Anthropic 协议（thinking 默认关闭）不下发。
+   * 严格校验的端点会 400/422 指名该字段——上层自动去掉重试一次，功能优先于延迟。
+   */
+  reasoningEffort?: ReasoningEffort
 }
 
 export interface EmbeddingsParams {
@@ -646,7 +654,11 @@ export async function chatCompletionStream(
   requireBaseUrl(params.endpoint.baseUrl)
   requireModel(params.endpoint.model)
   const anthropic = isAnthropic(params.endpoint)
-  const buildBody = (withUsage: boolean): string =>
+  // 扩展字段的自适应回退：严格校验的端点会 400/422 指名不认识的参数——逐个去掉重试，
+  // 功能可用永远优先于「拿到 usage」与「关思考」这两个增强。Anthropic 协议不带这些字段。
+  let withUsage = true
+  let withReasoning = !anthropic && params.reasoningEffort !== undefined
+  const buildBody = (): string =>
     JSON.stringify(
       anthropic
         ? anthropicBody(params.endpoint, params.messages, true)
@@ -654,23 +666,27 @@ export async function chatCompletionStream(
             model: params.endpoint.model,
             messages: params.messages,
             stream: true,
-            // include_usage 让端点回传 token 用量（成本可观测）；不认这个字段的
-            // 网关（严格校验的旧版实现）会 400——上层去掉字段重试一次，功能不受影响。
+            // include_usage 让端点回传 token 用量（成本可观测）。
             ...(withUsage ? { stream_options: { include_usage: true } } : {}),
+            ...(withReasoning && params.reasoningEffort !== undefined
+              ? { reasoning_effort: params.reasoningEffort }
+              : {}),
           },
     )
   // 流式不加死线：由消费方 abort；路径回退与一次性请求同规则。
-  let response = await postChat(params.endpoint, buildBody(true), undefined, params.signal)
+  let response = await postChat(params.endpoint, buildBody(), undefined, params.signal)
   if (!response.ok) {
     let failureText = await response.text()
-    if (
-      !anthropic &&
-      response.status === 400 &&
-      /stream_options|include_usage/i.test(failureText)
-    ) {
-      response = await postChat(params.endpoint, buildBody(false), undefined, params.signal)
-      if (response.ok) failureText = ''
-      else failureText = await response.text()
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (anthropic || (response.status !== 400 && response.status !== 422)) break
+      const dropUsage = withUsage && /stream_options|include_usage/i.test(failureText)
+      const dropReasoning = withReasoning && /reasoning/i.test(failureText)
+      if (!dropUsage && !dropReasoning) break
+      if (dropUsage) withUsage = false
+      if (dropReasoning) withReasoning = false
+      response = await postChat(params.endpoint, buildBody(), undefined, params.signal)
+      if (response.ok) break
+      failureText = await response.text()
     }
     if (!response.ok) throw statusError(response.status, extractUpstreamMessage(failureText))
   }

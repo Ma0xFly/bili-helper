@@ -7,6 +7,7 @@ import {
   panelErrorCopy,
   parseCitation,
   splitCitations,
+  splitSummaryLead,
   summaryAgoSeconds,
   trimChatHistory,
 } from './panel-logic'
@@ -63,6 +64,38 @@ describe('adSegmentLabel', () => {
 
   it('已含「至」字不重复追加', () => {
     expect(adSegmentLabel('恰饭段（至 00:09:40）', 580)).toBe('恰饭段（至 00:09:40）')
+  })
+})
+
+describe('splitSummaryLead', () => {
+  it('首段与列表之间折叠：说话句留在导语，列表进 rest', () => {
+    expect(splitSummaryLead('一句话总结：讲了三件事。\n\n- 要点一\n- 要点二')).toEqual({
+      lead: '一句话总结：讲了三件事。',
+      rest: '- 要点一\n- 要点二',
+    })
+  })
+
+  it('列表前没有空行也能切（模型输出常见形态）', () => {
+    expect(splitSummaryLead('先说结论。\n- 要点一')).toEqual({
+      lead: '先说结论。',
+      rest: '- 要点一',
+    })
+  })
+
+  it('标题也算块级结构：标题前导语保留在 lead', () => {
+    expect(splitSummaryLead('导语一句。\n\n## 核心要点\n\n正文')).toEqual({
+      lead: '导语一句。',
+      rest: '## 核心要点\n\n正文',
+    })
+  })
+
+  it('纯列表/单段正文不折叠（rest 为空）', () => {
+    expect(splitSummaryLead('- 只有要点\n- 没有导语')).toEqual({
+      lead: '- 只有要点\n- 没有导语',
+      rest: '',
+    })
+    expect(splitSummaryLead('只有一段话。')).toEqual({ lead: '只有一段话。', rest: '' })
+    expect(splitSummaryLead('')).toEqual({ lead: '', rest: '' })
   })
 })
 

@@ -54,6 +54,25 @@ export function adSegmentLabel(label: string, end: number): string {
   return label.includes('至') ? label : `${label}（至 ${formatPanelTimestamp(end)}）`
 }
 
+/**
+ * 摘要折叠切分：默认只露「一句话总结」所在的首段（或列表/标题前的导语），
+ * 其余正文交给「展开全文」。只有真正存在后文时才返回折叠用的 rest，避免单段短文也出开关。
+ */
+export function splitSummaryLead(summary: string): { lead: string; rest: string } {
+  const trimmed = summary.trim()
+  if (trimmed === '') return { lead: '', rest: '' }
+  // 第一个块级结构（列表/标题）之前的部分算导语；纯列表开头不折叠。
+  const match = /\r?\n(?=\s*(?:[-*+]\s|\d+\.\s|#{1,6}\s))/.exec(trimmed)
+  if (match === null) return { lead: trimmed, rest: '' }
+  const lead = trimmed.slice(0, match.index).trim()
+  const rest = trimmed.slice(match.index).trim()
+  // 整段以列表/标题开头时没有「一句话总结」可露，保持全文展示。
+  if (lead === '' || rest === '' || /^(?:[-*+]\s|\d+\.\s|#{1,6}\s)/.test(lead)) {
+    return { lead: trimmed, rest: '' }
+  }
+  return { lead, rest }
+}
+
 // ---------- 溯源标注解析 ----------
 
 export type CitationKind = 'subtitle' | 'danmaku'

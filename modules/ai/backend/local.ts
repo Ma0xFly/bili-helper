@@ -86,10 +86,13 @@ export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}
         // 面板暂不消费增量（onChunk 留空），只在收尾解析全文。
         const deadline = AbortSignal.timeout(SUMMARIZE_STREAM_TIMEOUT_MS)
         const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline
+        // reasoning_effort: none——总结是「按给定字幕做结构化整理」，schema 已约束输出，
+        // 关闭思考实测把 47–98s 压到 14–30s（ADR-0028）；端点不认该字段时客户端自动去掉重试。
         const { content, usage } = await chatCompletionStream({
           endpoint,
           messages: buildSummaryMessages(input),
           signal,
+          reasoningEffort: 'none',
           onChunk: () => {},
         })
         // 200 但流里解析不出任何内容（错误页/非流式体）：不算成功，别拿空总结糊弄面板。
