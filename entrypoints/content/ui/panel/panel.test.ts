@@ -263,16 +263,17 @@ describe('SummaryTab（总结交互）', () => {
     expect(panelActions.summarize).not.toHaveBeenCalled()
     expect(wrapper.find('.bh-markdown').text()).toContain('缓存总结')
     expect(wrapper.findAll('.bh-hl')).toHaveLength(1)
-    expect(wrapper.find('.bh-cache-note').text()).toContain('总结缓存于')
+    expect(wrapper.find('.bh-cache-badge').text()).toBe('已缓存过')
     expect(ui.summarySegments).toHaveLength(1)
 
     // 手动重新生成：清缓存提示、走模型、展示新结果。
     panelActions.summarize = vi.fn(async () => ({ summary: '# 新总结', segments: [] }))
-    await wrapper.find('.bh-cache-note .bh-link').trigger('click')
+    await wrapper.find('.bh-regenerate-row .bh-link').trigger('click')
     await flushPromises()
     expect(panelActions.summarize).toHaveBeenCalledTimes(1)
     expect(wrapper.find('.bh-markdown').text()).toContain('新总结')
-    expect(wrapper.find('.bh-cache-note').exists()).toBe(false)
+    expect(wrapper.find('.bh-cache-badge').exists()).toBe(false)
+    expect(wrapper.find('.bh-regenerate-row').exists()).toBe(false)
   })
 
   it('生成中：gen-pill（AI 生成中/停止生成）+ 骨架；停止 abort 回到空态', async () => {

@@ -50,7 +50,6 @@ export function formatPanelTimestamp(seconds: number): string {
 }
 
 /** 广告段标题区间提示（EXPERIENCE：广告段标题含区间提示）：无「至」字时补「（至 HH:MM:SS）」。 */
-/** 缓存回显的年龄文案（不跑 ticker，打开时算一次即可）：刚刚/分钟/小时/昨天/天。 */
 export function cacheAgeLabel(savedAt: number, now: number): string {
   if (!Number.isFinite(savedAt)) return '未知时间'
   const diff = Math.max(0, now - savedAt)

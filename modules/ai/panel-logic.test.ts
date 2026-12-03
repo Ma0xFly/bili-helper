@@ -3,7 +3,6 @@ import {
   CHAT_TURN_LIMIT,
   adSegmentLabel,
   buildContextUserMessage,
-  cacheAgeLabel,
   mergeSegmentsWithAds,
   panelErrorCopy,
   parseCitation,
@@ -280,20 +279,3 @@ describe('panelErrorCopy：auto 运行模式失败口径（ADR-0003）', () => {
   })
 })
 
-describe('cacheAgeLabel（总结缓存回显文案）', () => {
-  const NOW = Date.UTC(2026, 0, 2, 12, 0, 0)
-
-  it('刚刚 / 分钟 / 小时 / 昨天 / 天', () => {
-    expect(cacheAgeLabel(NOW - 10_000, NOW)).toBe('刚刚')
-    expect(cacheAgeLabel(NOW - 5 * 60_000, NOW)).toBe('5 分钟前')
-    expect(cacheAgeLabel(NOW - 3 * 3_600_000, NOW)).toBe('3 小时前')
-    expect(cacheAgeLabel(NOW - 26 * 3_600_000, NOW)).toBe('昨天')
-    expect(cacheAgeLabel(NOW - 3 * 24 * 3_600_000, NOW)).toBe('3 天前')
-  })
-
-  it('非法时间戳降级', () => {
-    expect(cacheAgeLabel(Number.NaN, NOW)).toBe('未知时间')
-    // 未来时间（时钟回拨）按刚刚处理。
-    expect(cacheAgeLabel(NOW + 60_000, NOW)).toBe('刚刚')
-  })
-})

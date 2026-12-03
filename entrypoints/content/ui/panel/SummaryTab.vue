@@ -11,7 +11,6 @@ import type { AiErrorInfo } from '../../../../modules/shared/error'
 import type { SummarizeResult, SummaryProgress } from '../../../../modules/ai/port'
 import {
   adSegmentLabel,
-  cacheAgeLabel,
   formatPanelTimestamp,
   mergeSegmentsWithAds,
   panelErrorCopy,
@@ -40,12 +39,29 @@ let ownsGeneration = false
 const generating = computed(() => panelActivity.summaryStatus === 'generating')
 
 // ---------- 缓存回显：同一视频重开直接展示上次总结，不重复调用模型（ADR-0032） ----------
-const cachedAt = ref<number | null>(null)
-/** 缓存提示只在「展示的是缓存」时出现；重新生成成功/失败后不再显示。 */
-const cacheNote = computed(() =>
-  cachedAt.value === null ? '' : `总结缓存于 ${cacheAgeLabel(cachedAt.value, Date.now())}`,
-)
+/** 顶部「已缓存过」提示只短暂出现（几秒后自动消失），不占常驻界面；「重新生成」另放底部。 */
+const cacheBadgeVisible = ref(false)
+/** 当前展示的是否为缓存回显：决定「重新生成」入口是否出现（生成成功后回到普通结果）。 */
+const cachedView = ref(false)
+let cacheBadgeTimer: ReturnType<typeof setTimeout> | null = null
 let cacheLoadToken = 0
+
+function clearCacheBadge(): void {
+  if (cacheBadgeTimer !== null) {
+    clearTimeout(cacheBadgeTimer)
+    cacheBadgeTimer = null
+  }
+  cacheBadgeVisible.value = false
+}
+
+function flashCacheBadge(): void {
+  clearCacheBadge()
+  cacheBadgeVisible.value = true
+  cacheBadgeTimer = setTimeout(() => {
+    cacheBadgeVisible.value = false
+    cacheBadgeTimer = null
+  }, 3500)
+}
 
 async function restoreCachedSummary(): Promise<void> {
   const session = panel.session
@@ -56,7 +72,8 @@ async function restoreCachedSummary(): Promise<void> {
   // 读缓存期间用户已手动生成/已有结果：回显让位，避免覆盖新内容。
   if (cached === null || generating.value || result.value !== null) return
   result.value = { summary: cached.summary, segments: cached.segments }
-  cachedAt.value = cached.savedAt
+  cachedView.value = true
+  flashCacheBadge()
   // 进度条章节刻度复用同一次缓存（章节缓存与本缓存分开，ADR-0030）。
   ui.summarySegments = cached.segments
 }
@@ -65,7 +82,8 @@ watch(
   () => panel.session?.bvid ?? null,
   () => {
     cacheLoadToken += 1
-    cachedAt.value = null
+    clearCacheBadge()
+    cachedView.value = false
     if (generating.value) return
     result.value = null
     void restoreCachedSummary()
@@ -153,7 +171,8 @@ async function generate(): Promise<void> {
   progressive.value = null
   stopped.value = false
   stopRequested = false
-  cachedAt.value = null
+  cachedView.value = false
+  clearCacheBadge()
   summaryExpanded.value = false
   collapsedGroups.value = new Set()
   ownsGeneration = true
@@ -302,7 +321,8 @@ async function saveBrandWord(segment: PanelSegment): Promise<void> {
 }
 
 onBeforeUnmount(() => {
-  // 组件因换视频被销毁：中止挂起请求；只收束自己持有的生成态，不踩新实例的标志。
+  // 组件因换视频被销毁：中止挂起请求、清掉缓存提示计时器；只收束自己持有的生成态，不踩新实例的标志。
+  clearCacheBadge()
   controller?.abort()
   if (ownsGeneration) {
     ownsGeneration = false
@@ -353,11 +373,8 @@ onBeforeUnmount(() => {
     <!-- 完成/渐进态：摘要（默认只露一句话总结，展开看全文） + 亮点（分组可折叠、默认全展开）；
          生成中按已到达的分段逐条出现，完成时换成最终结果（同一套模板）。 -->
     <template v-else-if="displayed">
+      <span v-if="cacheBadgeVisible" class="bh-cache-badge" role="status">已缓存过</span>
       <p v-if="stopped" class="bh-ask-hint">已停止生成，以下为已完成部分（未写入缓存和进度条）</p>
-      <p v-else-if="cacheNote !== ''" class="bh-cache-note">
-        <span>{{ cacheNote }}</span>
-        <button type="button" class="bh-link" @click="generate">重新生成</button>
-      </p>
       <div v-if="hasSummaryText" class="bh-card">
         <div class="bh-summary-body">
           <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->
@@ -436,6 +453,9 @@ onBeforeUnmount(() => {
           </section>
         </div>
       </template>
+      <p v-if="cachedView && !generating" class="bh-regenerate-row">
+        <button type="button" class="bh-link" @click="generate">重新生成</button>
+      </p>
     </template>
 
     <!-- 空态：声线文案 + 生成按钮 -->
