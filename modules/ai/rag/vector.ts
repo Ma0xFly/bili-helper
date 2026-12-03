@@ -43,14 +43,17 @@ export const MIN_SIMILARITY = 0.35
  */
 export function chunkSubtitleWindows(
   subtitles: Subtitle[],
-  windowSeconds: number = WINDOW_SECONDS,
-  maxChars: number = MAX_WINDOW_CHARS,
+  windowSeconds: number = WINDOW_SECONDS, // 默认 30 秒
+  maxChars: number = MAX_WINDOW_CHARS, // 默认 400 字
 ): SubtitleWindow[] {
+  // 先复制再排序：sort 原地修改，不能动调用方传进来的数组
   const sorted = [...subtitles].sort((a, b) => a.start - b.start)
   const windows: SubtitleWindow[] = []
+  // 正在装的窗口；null = 当前没有开着的窗口
   let current: { start: number; end: number; lines: string[] } | null = null
-  let totalChars = 0
+  let totalChars = 0 // 当前窗口已装字数（用于 400 字上限）
 
+  // 封窗：把 current 定格成一个窗口；index 取数组下标，三路召回靠它对齐全片
   const closeWindow = () => {
     if (!current || current.lines.length === 0) return
     windows.push({
@@ -62,21 +65,25 @@ export function chunkSubtitleWindows(
   }
 
   for (const line of sorted) {
+    // 当前未使用：封窗条件用的是 line.end - current.start（见下）
     const duration = Math.max(line.end - line.start, 0.5)
     const length = line.text.length
+    // 装不下就封窗：① 加上这句后窗口跨度超过 30 秒 ② 累计字数超过 400
     if (current && (line.end - current.start > windowSeconds || totalChars + length > maxChars)) {
       closeWindow()
       current = null
     }
+    // 没有开着的窗口：以这句为起点开新窗
     if (!current) {
       current = { start: line.start, end: line.end, lines: [] }
       totalChars = 0
     }
+    // 把这句塞进当前窗口；end 取最大值（字幕行不一定严格首尾相接）
     current.lines.push(line.text)
     current.end = Math.max(current.end, line.end)
     totalChars += length
   }
-  closeWindow()
+  closeWindow() // 循环结束，最后一窗也要封
   return windows
 }
 
@@ -181,23 +188,29 @@ export async function rankWindowsByVector(
     videoIdentityKey(video.bvid, video.cid),
     cacheScope ? { keepScope: cacheScope } : {},
   )
+  // 语料向量 + 窗口向量并行拉取（各自有缓存：语料键含语料哈希，窗口键含文本哈希）；
+  // 任一请求失败会整体 reject，由编排层决定降级（纯词表续跑），这里不做兜底
   const [corpusVectors, windowVectors] = await Promise.all([
     getCorpusVectors(endpoint, signal, corpus),
     getWindowVectors(windows, videoIdentityKey(video.bvid, video.cid), endpoint, signal),
   ])
+  // 先归一化成单位向量：后面算余弦就只剩点积
   const normalizedCorpus = corpusVectors.map(normalize)
   const normalizedWindows = windowVectors.map(normalize)
   const ranked: VectorRankedWindow[] = []
   for (let index = 0; index < windows.length; index += 1) {
     const windowVector = normalizedWindows[index]
-    if (!windowVector) continue
+    if (!windowVector) continue // 向量缺失/条数对不上：跳过该窗，不抛错
     let best = 0
+    // 每窗取与所有语料向量的最高相似度（"最像哪条广告话术"）
     for (const corpusVector of normalizedCorpus) {
       const similarity = cosineSimilarity(windowVector, corpusVector)
       if (similarity > best) best = similarity
     }
+    // 低于 0.35 视为无语义相关，不进召回结果
     if (best >= MIN_SIMILARITY) ranked.push({ index, score: best })
   }
+  // 分数降序；同分按下标升序，保证结果稳定
   ranked.sort((a, b) => b.score - a.score || a.index - b.index)
   return ranked
 }
