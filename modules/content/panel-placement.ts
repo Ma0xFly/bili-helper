@@ -9,6 +9,7 @@ import { createMutationBatch, type MutationBatch } from '../shared/mutation-batc
 // 宿主接线（WXT shadow host、面板应用挂载）见 entrypoints/content/index.ts。
 
 import type { TimerApi } from './marks-box'
+import type { PanelForm } from './panel-layout'
 
 export const PANEL_COMMENTS_TIMEOUT_MS = 8_000
 export const PANEL_QUIET_TIMEOUT_MS = 12_000
@@ -107,8 +108,8 @@ export interface PanelPlacementDeps {
   findVideo: () => HTMLVideoElement | null
   /** 面板当前应显（panelVisibleNow 单点；dock 触发前提）。 */
   panelShown: () => boolean
-  /** 当前生效形态：内嵌（右栏内联）｜侧栏（窗口右侧固定浮层）；全屏由接线层折算为侧栏。 */
-  getForm: () => 'inline' | 'sidebar'
+  /** 当前生效形态：非全屏内嵌｜全屏侧栏（见 resolvePanelForm）。 */
+  getForm: () => PanelForm
   /** 全屏元素（非全屏 null）：侧栏宿主挂进全屏元素内部才渲染/可点。 */
   getFullscreenElement: () => Element | null
   /** 侧栏宽度（与全屏让位同一算法，保证浮层与视频主区域几何一致）。 */

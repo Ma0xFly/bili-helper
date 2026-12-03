@@ -11,67 +11,6 @@
   width: 100%;
 }
 
-/* ---------- 右栏 tab 条（AI 助手页签 + 收起钮） ---------- */
-.bh-tab-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 0 0 10px;
-  padding: 4px;
-  background: var(--bh-surface-glass-strong);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--bh-glass-border);
-  border-radius: 12px;
-  pointer-events: auto;
-}
-
-.bh-strip-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 12px 5px 5px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--bh-text-primary);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.bh-strip-tab .bh-ai-orb {
-  width: 22px;
-  height: 22px;
-  font-size: 10px;
-}
-
-.bh-strip-tab.active {
-  background: var(--bh-purple-soft);
-  border-color: var(--bh-glass-border);
-  color: var(--bh-primary-deep);
-}
-
-.bh-strip-toggle {
-  padding: 5px 12px;
-  border: none;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--bh-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.bh-strip-toggle:hover {
-  color: var(--bh-primary);
-}
-
-.bh-root[data-dark] .bh-strip-tab.active {
-  background: var(--bh-purple-soft);
-  color: var(--bh-primary-bright);
-}
-
 .bh-panel {
   display: flex;
   flex-direction: column;
@@ -1113,16 +1052,16 @@
   overflow-wrap: break-word;
 }
 
-/* ---------- 双形态（ADR-0029）：侧栏形态 ---------- */
-/* 侧栏宿主由落位层 fixed 挂在窗口右侧（全屏挂进 fullscreenElement）；root 撑满宿主，
-   面板卡竖向填满、内部滚动。宿主本身 pointer-events:none，只有面板/浮标接收事件，
-   非全屏覆盖页面时空白区域点击穿透。 */
+/* ---------- 全屏侧栏（ADR-0029 修订） ---------- */
+/* 侧栏宿主由落位层 fixed 挂在窗口右侧（全屏挂进 fullscreenElement）；root 用 100vh 定高，
+   不依赖 WXT shadow host / mount 容器的高度链；面板卡竖向填满、内部滚动。宿主 pointer-events:none，
+   只有面板/悬浮球接收事件。 */
 .bh-root[data-layout='sidebar'] {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   width: 100%;
-  height: 100%;
+  height: 100vh;
   padding: 10px 12px 14px;
   pointer-events: none;
 }
@@ -1135,11 +1074,6 @@
   min-height: 0;
 }
 
-.bh-root[data-layout='sidebar'] .bh-tab-strip {
-  margin: 0 0 8px;
-  pointer-events: auto;
-}
-
 .bh-root[data-layout='sidebar'] .bh-panel {
   flex: 1;
   min-height: 0;
@@ -1149,31 +1083,15 @@
 
 .bh-root[data-layout='sidebar'] .bh-panel-body {
   overflow-y: auto;
+  min-height: 0;
 }
 
-/* 形态切换钮（内嵌/侧栏）：tab 条上的小胶囊。 */
-.bh-strip-layout {
-  flex-shrink: 0;
-  padding: 5px 10px;
-  border: 1px solid var(--bh-border-hairline);
-  border-radius: 9px;
-  background: var(--bh-surface-ghost);
-  color: var(--bh-primary);
-  font-size: 12px;
-  font-family: inherit;
-  cursor: pointer;
-}
-
-.bh-strip-layout:hover {
-  color: var(--bh-text-on-accent);
-  background: var(--bh-primary-deep);
-}
-
-/* 侧栏收起态：右边缘 AI 浮标（fixed 相对视口；点击展开侧栏）。 */
-.bh-sidebar-fab {
+/* 全屏收起态：右边缘垂直居中的 AI 小悬浮球（点击展开侧栏）。 */
+.bh-sidebar-orb {
   position: fixed;
-  top: 42%;
-  right: 10px;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
   z-index: 1;
   display: flex;
   align-items: center;
@@ -1191,8 +1109,8 @@
   cursor: pointer;
 }
 
-.bh-sidebar-fab .bh-ai-orb {
-  width: 26px;
-  height: 26px;
+.bh-sidebar-orb .bh-ai-orb {
+  width: 28px;
+  height: 28px;
   font-size: 10px;
 }

@@ -50,8 +50,7 @@ beforeEach(() => {
   panel.mode = 'local'
   panelActivity.summaryStatus = 'idle'
   panelActivity.chatAnswering = false
-  panel.layout = 'inline'
-  panel.collapsed = false
+  panel.sidebarOpen = false
   ui.ads = []
   ui.currentTime = 0
   ui.dark = false
@@ -60,7 +59,6 @@ beforeEach(() => {
   panelActions.summarize = vi.fn()
   panelActions.chat = vi.fn()
   panelActions.retryCollection = vi.fn()
-  panelActions.setLayout = vi.fn()
 })
 
 describe('PanelApp（面板壳）', () => {
@@ -131,30 +129,6 @@ describe('PanelApp（面板壳）', () => {
     expect(wrapper.find('.bh-panel-empty-title').exists()).toBe(true)
   })
 
-  it('折叠：经 tab 条收起（面板隐藏、tab 条保留），展开恢复且内容保留', async () => {
-    panel.session = makeSession()
-    panelActions.summarize = vi.fn(async () => ({ summary: '折叠前的总结', segments: [] }))
-    const wrapper = mount(PanelApp)
-    // tab 条是常驻的 tab 供续：AI 助手页签 + 收起钮。
-    expect(wrapper.find('.bh-strip-tab').text()).toContain('AI 助手')
-    await wrapper.find('.bh-btn-primary').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.bh-markdown').text()).toContain('折叠前的总结')
-    expect(wrapper.find('.bh-markdown').attributes('style') ?? '').not.toContain('display: none')
-
-    await wrapper.find('.bh-panel-collapse-btn').trigger('click')
-    expect(wrapper.find('.bh-panel').attributes('style') ?? '').toContain('display: none')
-    // tab 条仍在（收起不消失，作为右栏页签驻留）。
-    expect(wrapper.find('.bh-tab-strip').exists()).toBe(true)
-    expect(wrapper.find('.bh-strip-toggle').text()).toBe('展开')
-
-    await wrapper.find('.bh-strip-toggle').trigger('click')
-    expect(wrapper.find('.bh-panel').attributes('style') ?? '').not.toContain('display: none')
-    expect(wrapper.find('.bh-strip-toggle').text()).toBe('收起')
-    // 折叠往返不卸载 tab 子树：总结内容原样保留。
-    expect(wrapper.find('.bh-markdown').text()).toContain('折叠前的总结')
-  })
-
   it('副标题：默认标题行 / 生成中 / 提问流式中（不再显示完成相对时间）', async () => {
     panel.session = makeSession()
     const wrapper = mount(PanelApp)
@@ -173,24 +147,38 @@ describe('PanelApp（面板壳）', () => {
     expect(wrapper.find('.bh-panel-subtitle').text()).toBe('正在回答…')
   })
 
-  it('形态切换：tab 条按钮请求切换侧栏；侧栏形态渲染 data-layout 且全屏隐藏切换钮', async () => {
+  it('内嵌形态常驻：无页签条、无收起按钮、无悬浮球', async () => {
     panel.session = makeSession()
     const wrapper = mount(PanelApp)
     expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('inline')
-    expect(wrapper.find('.bh-strip-layout').text()).toBe('侧栏')
-    await wrapper.find('.bh-strip-layout').trigger('click')
-    expect(panelActions.setLayout).toHaveBeenCalledWith('sidebar')
+    expect(wrapper.find('.bh-tab-strip').exists()).toBe(false)
+    expect(wrapper.find('.bh-panel-collapse-btn').exists()).toBe(false)
+    expect(wrapper.find('.bh-sidebar-orb').exists()).toBe(false)
+    expect(wrapper.find('.bh-panel').attributes('style') ?? '').not.toContain('display: none')
+  })
 
-    panel.layout = 'sidebar'
-    await nextTick()
-    expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('sidebar')
-    expect(wrapper.find('.bh-strip-layout').text()).toBe('内嵌')
+  it('全屏悬浮球：默认只显示 AI 球，点球展开侧栏、收起按钮回到球', async () => {
+    panel.session = makeSession()
+    const wrapper = mount(PanelApp)
+    expect(wrapper.find('.bh-sidebar-orb').exists()).toBe(false)
 
     panel.fullscreen = true
     await nextTick()
     expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('sidebar')
-    expect(wrapper.find('.bh-strip-layout').exists()).toBe(false)
+    expect(wrapper.find('.bh-sidebar-orb').exists()).toBe(true)
+    expect(wrapper.find('.bh-panel').attributes('style') ?? '').toContain('display: none')
+
+    await wrapper.find('.bh-sidebar-orb').trigger('click')
+    expect(panel.sidebarOpen).toBe(true)
+    expect(wrapper.find('.bh-panel').attributes('style') ?? '').not.toContain('display: none')
+    expect(wrapper.find('.bh-sidebar-orb').exists()).toBe(false)
+
+    await wrapper.find('.bh-panel-collapse-btn').trigger('click')
+    expect(panel.sidebarOpen).toBe(false)
+    expect(wrapper.find('.bh-sidebar-orb').exists()).toBe(true)
+    expect(wrapper.find('.bh-panel').attributes('style') ?? '').toContain('display: none')
   })
+
 it('SPA 换视频：session.bvid 变化 → 子 tab 键控重建回空态', async () => {
     panel.session = makeSession('BV1old')
     panelActions.summarize = vi.fn(async () => ({

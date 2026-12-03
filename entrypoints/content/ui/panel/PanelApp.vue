@@ -1,19 +1,18 @@
 <script setup lang="ts">
-// 面板壳（ADR-0029）：AI 助手标题行 + 总结/提问两 tab + 两种形态——
-//   内嵌（inline）：右栏文档流内联的 tab 条 + 面板；
-//   侧栏（sidebar）：窗口右侧固定浮层（全屏时挂进 fullscreenElement 并让视频让位）。
-// 形态由 panel.layout 偏好决定，全屏强制侧栏；切换经 panelActions.setLayout（接线层落位+持久化）。
+// 面板壳（ADR-0029 修订）：AI 助手标题行 + 总结/提问两 tab。
+//   非全屏 = 内嵌：插在右栏文档流，随页面滚动、把原生内容往下推；面板常驻（无页签条、无收起）。
+//   真全屏 = 侧栏：默认收起为右边缘 AI 小悬浮球；点球展开右侧侧栏（占满全屏高度、
+//   挂进 fullscreenElement，视频让出右侧一列）；侧栏右上「收起」回悬浮球。
 // 显隐 gate：设置读回 + 总开关 + popup 页内快开关，由接线层 drive；主标题行为态副标题
 // （正在阅读视频字幕… / 正在回答… / B站智能助手 · ⟨标题⟩）。
 // SPA 换视频按 session.bvid 键控子 tab 自复位（Vue 重建，状态回空态）。
-// 折叠与隐藏都走 v-show：不卸载 tab 子树，跨折叠/隐藏保留各 tab 已生成内容与生成态。
-// 视觉 token 全部来自 overlay.css 变量（零裸 hex），亮暗随 [data-dark]。
+// 隐藏走 v-show：不卸载 tab 子树，跨全屏开合/隐藏保留各 tab 已生成内容与生成态。
+// 视觉 token 全部来自 overlay.css 变量（零裸 hex），亮暗随 [data-dark]（沿用现有两套主题）。
 import { computed, nextTick, ref, watch } from 'vue'
 import SummaryTab from './SummaryTab.vue'
 import ChatTab from './ChatTab.vue'
 import { panel, panelActivity, panelActions } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
-import { resolvePanelForm } from '../../../../modules/content/panel-layout'
 import './panel.css'
 
 type PanelTab = 'summary' | 'chat'
@@ -23,15 +22,14 @@ const TABS: { key: PanelTab; label: string }[] = [
   { key: 'chat', label: '提问' },
 ]
 
-/** 面板显隐 gate：设置读回 + 总开关 + popup 快开关；读回前保持隐藏不闪现。
- * 全屏不再隐藏面板（全屏形态 = 挂进 fullscreenElement 的侧栏，见 panel-placement）。 */
+/** 面板显隐 gate：设置读回 + 总开关 + popup 快开关；读回前保持隐藏不闪现。 */
 const visible = computed(() => panel.ready && panel.masterEnabled && panel.pageEnabled)
 
-/** 生效形态：全屏强制侧栏（内嵌宿主在 fullscreenElement 之外不可见）。 */
-const form = computed(() => resolvePanelForm(panel.layout, panel.fullscreen))
+/** 面板本体是否显示：非全屏常驻；全屏仅侧栏展开时显示（否则只剩悬浮球）。 */
+const showPanel = computed(() => !panel.fullscreen || panel.sidebarOpen)
 
-/** 侧栏收起态：只留右边缘 AI 浮标（内嵌收起仍是 tab 条）。 */
-const sidebarFab = computed(() => form.value === 'sidebar' && panel.collapsed)
+/** 全屏悬浮球：全屏且侧栏收起时出现。 */
+const showOrb = computed(() => panel.fullscreen && !panel.sidebarOpen)
 
 const activeTab = ref<PanelTab>('summary')
 
@@ -50,15 +48,6 @@ const subtitle = computed(() => {
   const title = panel.session?.title.trim()
   return title ? `B站智能助手 · ${title}` : 'B站智能助手'
 })
-
-const layoutToggleLabel = computed(() => (panel.layout === 'inline' ? '侧栏' : '内嵌'))
-const layoutToggleTitle = computed(() =>
-  panel.layout === 'inline' ? '切到侧栏形态' : '切到内嵌形态',
-)
-
-function toggleLayout(): void {
-  panelActions.setLayout(panel.layout === 'inline' ? 'sidebar' : 'inline')
-}
 
 const tabButtons: Array<HTMLButtonElement | null> = []
 
@@ -87,57 +76,17 @@ function onTabKeydown(event: KeyboardEvent): void {
 </script>
 
 <template>
-  <!-- 内嵌形态：文档流内联（原版同款）——面板是右栏里的一个 tab，随页面滚动、把原生内容往下推。
-       侧栏形态：由落位层 fixed 挂在窗口右侧（全屏挂进 fullscreenElement，并让视频让位）。
+  <!-- 内嵌：文档流内联（右栏）；侧栏：落位层 fixed 挂在窗口右侧（全屏挂进 fullscreenElement）。
        .bh-root 承载 --bh-* token 与字体，data-dark 随 B 站夜间模式。 -->
   <div
     class="bh-root"
     :data-dark="ui.dark ? '' : undefined"
-    :data-layout="form"
+    :data-layout="panel.fullscreen ? 'sidebar' : 'inline'"
     :data-fullscreen="panel.fullscreen ? '' : undefined"
-    :data-collapsed="panel.collapsed ? '' : undefined"
   >
     <div v-show="visible" class="bh-panel-root">
-      <div
-        v-show="!sidebarFab"
-        class="bh-tab-strip"
-        role="tablist"
-        aria-label="AI 助手面板"
-      >
-        <button
-          type="button"
-          role="tab"
-          class="bh-strip-tab"
-          :class="{ active: !panel.collapsed }"
-          :aria-selected="!panel.collapsed ? 'true' : 'false'"
-          :aria-expanded="!panel.collapsed ? 'true' : 'false'"
-          @click="panel.collapsed = false"
-        >
-          <span class="bh-ai-orb" aria-hidden="true">AI</span>
-          <span>AI 助手</span>
-        </button>
-        <button
-          v-if="!panel.fullscreen"
-          type="button"
-          class="bh-strip-layout"
-          :aria-label="layoutToggleTitle"
-          :title="layoutToggleTitle"
-          @click="toggleLayout"
-        >
-          {{ layoutToggleLabel }}
-        </button>
-        <button
-          type="button"
-          class="bh-strip-toggle"
-          :aria-label="panel.collapsed ? '展开 AI 面板' : '收起 AI 面板'"
-          @click="panel.collapsed = !panel.collapsed"
-        >
-          {{ panel.collapsed ? '展开' : '收起' }}
-        </button>
-      </div>
-
       <section
-        v-show="!panel.collapsed"
+        v-show="showPanel"
         class="bh-panel"
         role="region"
         aria-label="AI 助手面板"
@@ -150,10 +99,11 @@ function onTabKeydown(event: KeyboardEvent): void {
               <span class="bh-panel-subtitle">{{ subtitle }}</span>
             </div>
             <button
+              v-if="panel.fullscreen"
               type="button"
               class="bh-panel-collapse-btn"
-              aria-label="收起面板"
-              @click="panel.collapsed = true"
+              aria-label="收起侧栏"
+              @click="panel.sidebarOpen = false"
             >
               −
             </button>
@@ -210,11 +160,12 @@ function onTabKeydown(event: KeyboardEvent): void {
       </section>
 
       <button
-        v-if="sidebarFab"
+        v-if="showOrb"
         type="button"
-        class="bh-sidebar-fab"
-        aria-label="展开 AI 助手"
-        @click="panel.collapsed = false"
+        class="bh-sidebar-orb"
+        aria-label="打开 AI 助手侧栏"
+        title="打开 AI 助手"
+        @click="panel.sidebarOpen = true"
       >
         <span class="bh-ai-orb" aria-hidden="true">AI</span>
       </button>

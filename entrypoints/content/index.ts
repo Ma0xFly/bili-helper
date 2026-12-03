@@ -41,11 +41,7 @@ import {
   isWatchlaterSurfaceHref,
   PanelPlacementController,
 } from '../../modules/content/panel-placement'
-import {
-  normalizePanelLayout,
-  panelSidebarWidth,
-  resolvePanelForm,
-} from '../../modules/content/panel-layout'
+import { panelSidebarWidth, resolvePanelForm } from '../../modules/content/panel-layout'
 import { panel, panelActions, panelBackoffMs, panelVisibleNow } from '../../modules/content/panel-state'
 import {
   MSG_AD_SKIP_PAGE_STATE,
@@ -417,19 +413,6 @@ export default defineContentScript({
       const settings = await readAiSettings()
       return resolveBackend(settings).chat(input, handlers)
     }
-    // 形态切换（内嵌 ⇄ 侧栏，ADR-0029）：偏好存 storage.local 单独键（不进配置备份/同步）。
-    panelActions.setLayout = (next) => {
-      const layout = normalizePanelLayout(next)
-      if (panel.layout === layout) return
-      panel.layout = layout
-      void browser.storage.local
-        .set({ panelLayout: layout })
-        .catch(() => {
-          // 偏好写失败静默：本次会话仍按用户选择渲染。
-        })
-      placement.tick()
-      syncFullscreenSidebarSpace()
-    }
 
     // ---------- 面板会话：懒采集上下文（视频/字幕/弹幕/评论）供总结/提问使用 ----------
     // 只在面板实际可见（设置读回 + 总开关/页内开关）且页面可见（非后台标签）时采集；
@@ -535,7 +518,7 @@ export default defineContentScript({
       findVideo,
       panelShown: panelShownNow,
       // 生效形态（全屏强制侧栏）与侧栏宿主目标/宽度：与全屏让位共用同一算法。
-      getForm: () => resolvePanelForm(panel.layout, panel.fullscreen),
+      getForm: () => resolvePanelForm(panel.fullscreen),
       getFullscreenElement: () => window.document.fullscreenElement,
       getSidebarWidth: () => panelSidebarWidth(window.innerWidth),
       // 已知稍后看面判定（dock 触发面）：panel-placement 导出的纯函数（可单测）。
@@ -549,9 +532,9 @@ export default defineContentScript({
     // 周期检查驱动就绪三重门与失位重插（原版为 500ms 重试链 + 观察器，这里以 1.5s 周期承担）。
     placement.tick()
 
-    // 形态/收起变化：立即重落位，并同步全屏让位宽度（面板头按钮直接改 panel 状态）。
+    // 侧栏开合/全屏变化：立即重落位，并同步全屏让位宽度（悬浮球/收起按钮直接改 panel 状态）。
     watch(
-      () => [panel.layout, panel.collapsed, panel.fullscreen],
+      () => [panel.sidebarOpen, panel.fullscreen],
       () => {
         placement.tick()
         syncFullscreenSidebarSpace()
@@ -692,11 +675,7 @@ export default defineContentScript({
 
     function syncFullscreenSidebarSpace(): void {
       const fullscreen = window.document.fullscreenElement
-      const reserve =
-        fullscreen !== null &&
-        resolvePanelForm(panel.layout, true) === 'sidebar' &&
-        !panel.collapsed &&
-        panelShownNow()
+      const reserve = fullscreen !== null && panel.sidebarOpen && panelShownNow()
       const area = fullscreen?.querySelector<HTMLElement>('.bpx-player-primary-area') ?? null
       if (!reserve || !area) {
         clearFullscreenSidebarSpace()
@@ -716,6 +695,8 @@ export default defineContentScript({
 
     const onFullscreenChange = (): void => {
       panel.fullscreen = window.document.fullscreenElement !== null
+      // 退出全屏：侧栏回到收起态（下次全屏默认只显示悬浮球）。
+      if (!panel.fullscreen) panel.sidebarOpen = false
       const host = uiMount?.shadowHost
       if (host) {
         const fullscreen = window.document.fullscreenElement
@@ -758,12 +739,6 @@ export default defineContentScript({
       chapterSync.setEnabled(initialSettings.chapterMarksEnabled)
     } catch {
       // 读取失败保留默认 true（被动 UI 无惊扰），用户可在设置页切换。
-    }
-    try {
-      const storedLayout = await browser.storage.local.get({ panelLayout: 'inline' })
-      panel.layout = normalizePanelLayout(storedLayout.panelLayout)
-    } catch {
-      // 偏好读取失败：保持默认内嵌形态。
     }
     panel.ready = true
     syncOverlay()

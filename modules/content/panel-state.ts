@@ -5,7 +5,6 @@
 import { reactive } from 'vue'
 import type { AiContext, ChatHandlers, ChatInput, SummarizeInput, SummarizeResult } from '../ai/port'
 import type { AiMode } from '../settings'
-import type { PanelLayout } from './panel-layout'
 
 /** 当前视频的采集会话：bvid 是 SPA 换视频的比对键（变化即面板状态复位）。 */
 export interface PanelSession {
@@ -26,8 +25,6 @@ export interface PanelActions {
   chat: (input: ChatInput, handlers: ChatHandlers) => Promise<void>
   /** 重试上下文采集（面板错误态的重试按钮；接线层重置退避后立即再采）。 */
   retryCollection: () => void
-  /** 切换面板形态（内嵌右栏 ⇄ 固定侧栏）；接线层负责落位、全屏让位与偏好持久化。 */
-  setLayout: (layout: PanelLayout) => void
 }
 
 export const panel = reactive({
@@ -37,12 +34,10 @@ export const panel = reactive({
   mode: 'local' as AiMode,
   /** popup「总结面板」页内快开关（本页内生效，不持久化）。 */
   pageEnabled: true,
-  /** 全屏态：全屏时面板切「侧栏形态」并挂进 fullscreenElement（ADR-0029）；不再整体隐藏。 */
+  /** 全屏态：全屏时面板挂进 fullscreenElement，默认收起为右侧小悬浮球（ADR-0029）。 */
   fullscreen: false,
-  /** 用户选择的形态（ADR-0029）：常驻偏好，全屏时强制按侧栏形态渲染。 */
-  layout: 'inline' as PanelLayout,
-  /** 当前形态是否收起（内嵌=只剩 tab 条；侧栏=右边缘 AI 浮标）。 */
-  collapsed: false,
+  /** 全屏侧栏展开态：仅全屏有意义；默认收起（小球），点球展开、点收起按钮/退出全屏复位。 */
+  sidebarOpen: false,
   /** 设置读回完成前保持隐藏：panelEnabled=false 用户不会看到面板闪现。 */
   ready: false,
   /** 当前视频会话；null = 尚未采集完成（组件按 session.bvid 键控，变化即自复位）。 */
@@ -69,7 +64,6 @@ export const panelActions: PanelActions = {
   summarize: () => Promise.reject(new Error('面板尚未接线：summarize 不可用')),
   chat: () => Promise.reject(new Error('面板尚未接线：chat 不可用')),
   retryCollection: () => {},
-  setLayout: () => {},
 }
 
 /** 面板可见性纯判定（接线层采集/显隐 gate 单点）：设置读回 + 总开关/页内开关 + 页面可见。
