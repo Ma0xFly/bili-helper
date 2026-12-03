@@ -99,6 +99,20 @@
   box-shadow: 0 4px 14px var(--bh-shadow-accent), 0 0 18px var(--bh-glow-pink-soft);
 }
 
+/* 项目 logo（扩展图标 icon/128.png）：面板标题与全屏悬浮球统一用它，不再画渐变「AI」圆球。 */
+.bh-logo {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  object-fit: cover;
+  box-shadow: 0 4px 14px var(--bh-shadow-accent);
+}
+
+.bh-root[data-dark] .bh-logo {
+  box-shadow: 0 4px 14px var(--bh-shadow-accent), 0 0 18px var(--bh-glow-pink-soft);
+}
+
 .bh-panel-title-wrap {
   flex: 1;
   min-width: 0;
@@ -1170,6 +1184,12 @@
   box-shadow: 0 10px 26px var(--bh-shadow-card);
   pointer-events: auto;
   cursor: pointer;
+}
+
+.bh-sidebar-orb .bh-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
 }
 
 .bh-sidebar-orb .bh-ai-orb {

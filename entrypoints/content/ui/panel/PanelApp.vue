@@ -13,7 +13,21 @@ import SummaryTab from './SummaryTab.vue'
 import ChatTab from './ChatTab.vue'
 import { panel, panelActivity, panelActions } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
+import { browser } from '../../../../modules/shared/browser'
 import './panel.css'
+
+/** 面板身份标记统一用项目 logo（扩展图标）：manifest 已声明 web_accessible_resources。 */
+function panelLogoUrl(): string {
+  try {
+    // WXT 的 browser 类型未声明 runtime.getURL，与内容脚本其它调用点一样显式补类型。
+    return (browser.runtime as unknown as { getURL: (path: string) => string }).getURL('icon/128.png')
+  } catch {
+    // 测试环境等没有扩展 API 时退回纯文字「AI」标记。
+    return ''
+  }
+}
+
+const logoUrl = panelLogoUrl()
 
 type PanelTab = 'summary' | 'chat'
 
@@ -93,7 +107,8 @@ function onTabKeydown(event: KeyboardEvent): void {
       >
         <header class="bh-panel-head">
           <div class="bh-panel-title-row">
-            <span class="bh-ai-orb" aria-hidden="true">AI</span>
+            <img v-if="logoUrl !== ''" class="bh-logo" :src="logoUrl" alt="" aria-hidden="true" />
+            <span v-else class="bh-ai-orb" aria-hidden="true">AI</span>
             <div class="bh-panel-title-wrap">
               <span class="bh-panel-title">AI 助手</span>
               <span class="bh-panel-subtitle">{{ subtitle }}</span>
@@ -167,7 +182,8 @@ function onTabKeydown(event: KeyboardEvent): void {
         title="打开 AI 助手"
         @click="panel.sidebarOpen = true"
       >
-        <span class="bh-ai-orb" aria-hidden="true">AI</span>
+        <img v-if="logoUrl !== ''" class="bh-logo" :src="logoUrl" alt="" aria-hidden="true" />
+        <span v-else class="bh-ai-orb" aria-hidden="true">AI</span>
       </button>
     </div>
   </div>

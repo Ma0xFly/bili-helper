@@ -8,6 +8,10 @@ export default defineConfig({
     name: 'B站智能助手',
     permissions: ['storage'],
     host_permissions: ['http://*/*', 'https://*/*'],
+    // 面板标题/悬浮球用项目 logo（扩展图标）；content script 注入页面后经 runtime URL 读取。
+    web_accessible_resources: [
+      { resources: ['icon/128.png'], matches: ['https://www.bilibili.com/*'] },
+    ],
   },
   vite: () => ({
     plugins: [UnoCSS()],
