@@ -41,6 +41,11 @@ import {
   isWatchlaterSurfaceHref,
   PanelPlacementController,
 } from '../../modules/content/panel-placement'
+import {
+  normalizePanelLayout,
+  panelSidebarWidth,
+  resolvePanelForm,
+} from '../../modules/content/panel-layout'
 import { panel, panelActions, panelBackoffMs, panelVisibleNow } from '../../modules/content/panel-state'
 import {
   MSG_AD_SKIP_PAGE_STATE,
@@ -412,9 +417,22 @@ export default defineContentScript({
       const settings = await readAiSettings()
       return resolveBackend(settings).chat(input, handlers)
     }
+    // 形态切换（内嵌 ⇄ 侧栏，ADR-0029）：偏好存 storage.local 单独键（不进配置备份/同步）。
+    panelActions.setLayout = (next) => {
+      const layout = normalizePanelLayout(next)
+      if (panel.layout === layout) return
+      panel.layout = layout
+      void browser.storage.local
+        .set({ panelLayout: layout })
+        .catch(() => {
+          // 偏好写失败静默：本次会话仍按用户选择渲染。
+        })
+      placement.tick()
+      syncFullscreenSidebarSpace()
+    }
 
     // ---------- 面板会话：懒采集上下文（视频/字幕/弹幕/评论）供总结/提问使用 ----------
-    // 只在面板实际可见（设置读回 + 总开关/页内开关 + 非全屏）且页面可见（非后台标签）时采集；
+    // 只在面板实际可见（设置读回 + 总开关/页内开关）且页面可见（非后台标签）时采集；
     // 退避按 bvid 记忆（导航即重置，SPA 快切不困在旧冷却里），失败指数退避带封顶。
     let panelCollectFailures = 0
     let panelNextCollectAt = 0
@@ -516,6 +534,10 @@ export default defineContentScript({
       dom: createDefaultPanelPlacementDom(() => window.document),
       findVideo,
       panelShown: panelShownNow,
+      // 生效形态（全屏强制侧栏）与侧栏宿主目标/宽度：与全屏让位共用同一算法。
+      getForm: () => resolvePanelForm(panel.layout, panel.fullscreen),
+      getFullscreenElement: () => window.document.fullscreenElement,
+      getSidebarWidth: () => panelSidebarWidth(window.innerWidth),
       // 已知稍后看面判定（dock 触发面）：panel-placement 导出的纯函数（可单测）。
       isWatchlaterSurface: () => isWatchlaterSurfaceHref(window.location.href),
       getHost: () => (panelMount && panelContainer ? panelMount.shadowHost : null),
@@ -526,6 +548,15 @@ export default defineContentScript({
 
     // 周期检查驱动就绪三重门与失位重插（原版为 500ms 重试链 + 观察器，这里以 1.5s 周期承担）。
     placement.tick()
+
+    // 形态/收起变化：立即重落位，并同步全屏让位宽度（面板头按钮直接改 panel 状态）。
+    watch(
+      () => [panel.layout, panel.collapsed, panel.fullscreen],
+      () => {
+        placement.tick()
+        syncFullscreenSidebarSpace()
+      },
+    )
 
     function getPanelPageState(): PanelPageState {
       return { available: true, pageEnabled: panel.pageEnabled, masterEnabled: panel.masterEnabled }
@@ -643,8 +674,46 @@ export default defineContentScript({
     window.document.addEventListener('timeupdate', updatePanelTime, true)
     window.document.addEventListener('seeked', updatePanelTime, true)
 
-    // 全屏：把 shadow host 移进全屏元素（保证浮层在顶层），并重做标；
-    // 面板随全屏隐藏（提示条/标记不受影响）。
+    // ---------- 全屏：浮层宿主迁移 + 侧栏形态让位（ADR-0029） ----------
+    // 真全屏时只有 fullscreenElement 内的节点才渲染：覆盖层宿主与侧栏宿主都必须迁进去。
+    // 侧栏展开时把播放器主区域收窄、右侧让出一列（真机实测控件/弹幕/进度条自适应），
+    // 收起/退出全屏必须还原并 dispatch resize（否则普通布局被压窄）。
+    let fsSidebarApplied: { area: HTMLElement; prevWidth: string; prevFlex: string } | null = null
+    let fsSidebarWidthPx = 0
+
+    function clearFullscreenSidebarSpace(): void {
+      if (!fsSidebarApplied) return
+      fsSidebarApplied.area.style.width = fsSidebarApplied.prevWidth
+      fsSidebarApplied.area.style.flex = fsSidebarApplied.prevFlex
+      fsSidebarApplied = null
+      fsSidebarWidthPx = 0
+      window.dispatchEvent(new Event('resize'))
+    }
+
+    function syncFullscreenSidebarSpace(): void {
+      const fullscreen = window.document.fullscreenElement
+      const reserve =
+        fullscreen !== null &&
+        resolvePanelForm(panel.layout, true) === 'sidebar' &&
+        !panel.collapsed &&
+        panelShownNow()
+      const area = fullscreen?.querySelector<HTMLElement>('.bpx-player-primary-area') ?? null
+      if (!reserve || !area) {
+        clearFullscreenSidebarSpace()
+        return
+      }
+      if (fsSidebarApplied && fsSidebarApplied.area !== area) clearFullscreenSidebarSpace()
+      if (!fsSidebarApplied) {
+        fsSidebarApplied = { area, prevWidth: area.style.width, prevFlex: area.style.flex }
+      }
+      const width = panelSidebarWidth(window.innerWidth)
+      if (fsSidebarWidthPx === width && area.style.width !== '') return
+      fsSidebarWidthPx = width
+      area.style.width = `calc(100% - ${width}px)`
+      area.style.flex = '0 0 auto'
+      window.dispatchEvent(new Event('resize'))
+    }
+
     const onFullscreenChange = (): void => {
       panel.fullscreen = window.document.fullscreenElement !== null
       const host = uiMount?.shadowHost
@@ -660,6 +729,8 @@ export default defineContentScript({
           // 全屏元素不可用/已被移除：留在原宿主，不做任何 UI 打扰。
         }
       }
+      placement.tick()
+      syncFullscreenSidebarSpace()
       controller.requestRemesh()
       fallbackMarksBox.requestRemesh()
       syncOverlay()
@@ -670,6 +741,7 @@ export default defineContentScript({
     // 扩展重载/失效：摘掉注入进原生条的节点与样式，内联面板 wrapper 与浮动 dock wrapper
     // 一并从宿主 DOM 移除（不留空壳；Shadow 浮层随宿主自生自灭）。
     ctx.onInvalidated(() => {
+      clearFullscreenSidebarSpace()
       siteLoop.stop()
       documentObserver.disconnect()
       fallbackMarksBox.stop()
@@ -686,6 +758,12 @@ export default defineContentScript({
       chapterSync.setEnabled(initialSettings.chapterMarksEnabled)
     } catch {
       // 读取失败保留默认 true（被动 UI 无惊扰），用户可在设置页切换。
+    }
+    try {
+      const storedLayout = await browser.storage.local.get({ panelLayout: 'inline' })
+      panel.layout = normalizePanelLayout(storedLayout.panelLayout)
+    } catch {
+      // 偏好读取失败：保持默认内嵌形态。
     }
     panel.ready = true
     syncOverlay()

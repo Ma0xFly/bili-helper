@@ -258,11 +258,6 @@ export function panelErrorCopy(info: AiErrorInfo, context?: PanelErrorContext): 
   return withAutoContext(copy, context)
 }
 
-/** 生成完成相对时间：「总结完成于 X 秒前」的秒数（向下取整、负值归零）。 */
-export function summaryAgoSeconds(doneAtMs: number, nowMs: number): number {
-  return Math.max(0, Math.floor((nowMs - doneAtMs) / 1000))
-}
-
 // ---------- 流式自动滚底判定 ----------
 
 /** 滚动近底容差（px）：距底该值内视为「在底部」。 */

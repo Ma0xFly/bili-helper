@@ -105,7 +105,6 @@ async function generate(): Promise<void> {
     // 时间线镜像进共享状态：章节接线层监听它 → 持久化缓存 + 与官方看点合并上进度条。
     ui.summarySegments = generated.segments
     ownsGeneration = false
-    panelActivity.summaryDoneAt = Date.now()
     panelActivity.summaryStatus = 'done'
   } catch (caught) {
     // 用户点停止：abort 抛错回到空态（总结无部分产物可保留）。

@@ -8,7 +8,6 @@ import {
   parseCitation,
   splitCitations,
   splitSummaryLead,
-  summaryAgoSeconds,
   trimChatHistory,
 } from './panel-logic'
 import type { AdSegment, AiContext, SummarySegment } from './port'
@@ -228,12 +227,6 @@ describe('panelErrorCopy（EXPERIENCE 文案表）', () => {
   })
 })
 
-describe('summaryAgoSeconds', () => {
-  it('向下取整、负值归零', () => {
-    expect(summaryAgoSeconds(10_000, 22_400)).toBe(12)
-    expect(summaryAgoSeconds(10_000, 9_000)).toBe(0)
-  })
-})
 describe('错误文案：http 无状态码与 parse 具体原因', () => {
   it('http 无状态码（HTTP 200 + 业务错误体）用通用文案，不再拼出「端点返回了 错误」', () => {
     const copy = panelErrorCopy({ kind: 'http', message: 'invalid token（code 401）' })

@@ -5,7 +5,7 @@ import { panelBackoffMs, panelVisibleNow } from './panel-state'
 
 describe('panelVisibleNow（面板采集/显隐 gate）', () => {
   function state(overrides: Partial<Parameters<typeof panelVisibleNow>[0]> = {}) {
-    return { ready: true, masterEnabled: true, pageEnabled: true, fullscreen: false, ...overrides }
+    return { ready: true, masterEnabled: true, pageEnabled: true, ...overrides }
   }
 
   it('全绿时可见', () => {
@@ -16,10 +16,9 @@ describe('panelVisibleNow（面板采集/显隐 gate）', () => {
     expect(panelVisibleNow(state({ ready: false }), true)).toBe(false)
   })
 
-  it('总开关关 / 页内开关关 / 全屏 任一即不可见', () => {
+  it('总开关关 / 页内开关关 任一即不可见', () => {
     expect(panelVisibleNow(state({ masterEnabled: false }), true)).toBe(false)
     expect(panelVisibleNow(state({ pageEnabled: false }), true)).toBe(false)
-    expect(panelVisibleNow(state({ fullscreen: true }), true)).toBe(false)
   })
 
   it('后台标签页不可见（懒采集可见性门）', () => {

@@ -24,6 +24,9 @@ export const PANEL_HOST_ID = 'bili-helper-ai-panel-host'
 export const PANEL_HOST_CLASS = 'bili-helper-ai-panel-host'
 /** 浮动 dock wrapper：fixed 挂 body 承载 WXT shadow 宿主。 */
 export const PANEL_DOCK_ID = 'bili-helper-ai-panel-dock'
+/** 侧栏形态宿主 wrapper：fixed 挂 body（全屏时挂 fullscreenElement 内部才可见）。 */
+export const PANEL_SIDEBAR_ID = 'bili-helper-ai-panel-sidebar'
+export const PANEL_SIDEBAR_CLASS = 'bili-helper-ai-panel-sidebar'
 
 const PANEL_COLUMN_SELECTORS = [
   '.right-container-inner.scroll-sticky',
@@ -104,6 +107,12 @@ export interface PanelPlacementDeps {
   findVideo: () => HTMLVideoElement | null
   /** 面板当前应显（panelVisibleNow 单点；dock 触发前提）。 */
   panelShown: () => boolean
+  /** 当前生效形态：内嵌（右栏内联）｜侧栏（窗口右侧固定浮层）；全屏由接线层折算为侧栏。 */
+  getForm: () => 'inline' | 'sidebar'
+  /** 全屏元素（非全屏 null）：侧栏宿主挂进全屏元素内部才渲染/可点。 */
+  getFullscreenElement: () => Element | null
+  /** 侧栏宽度（与全屏让位同一算法，保证浮层与视频主区域几何一致）。 */
+  getSidebarWidth: () => number
   /** 已知稍后看面判定（pathname /list/* 或 ?page=WatchLater*；接线层注入，page 值前缀容错）。 */
   isWatchlaterSurface: () => boolean
   /** WXT shadow 宿主（落位前隐藏，落位后移入 wrapper）；null = 面板 UI 未装配。 */
@@ -128,6 +137,9 @@ export class PanelPlacementController {
   private quietObserved: Element | null = null
   private appMounted = false
 
+  // ---------- 侧栏形态状态（ADR-0029） ----------
+  private sidebarWrapper: HTMLDivElement | null = null
+
   // ---------- 浮动 dock 状态 ----------
   private dockWrapper: HTMLDivElement | null = null
   private lastSurface: boolean | null = null
@@ -149,6 +161,7 @@ export class PanelPlacementController {
     quietAt: number | null
     inlineConnected: boolean
     dockConnected: boolean
+    sidebarConnected: boolean
     dockClockAt: number | null
   } {
     return {
@@ -159,6 +172,7 @@ export class PanelPlacementController {
       quietAt: this.quietAt,
       inlineConnected: this.wrapper?.isConnected ?? false,
       dockConnected: this.dockWrapper?.isConnected ?? false,
+      sidebarConnected: this.sidebarWrapper?.isConnected ?? false,
       dockClockAt: this.dockClockAt,
     }
   }
@@ -173,6 +187,21 @@ export class PanelPlacementController {
       this.detachPanel()
       return
     }
+    // 侧栏形态（ADR-0029）：不占文档流，直接 fixed 挂窗口右侧；全屏挂进 fullscreenElement。
+    // 已知落位面才出现（视频页/列表页/稍后看面），普通首页等仍休眠。
+    if (this.deps.getForm() === 'sidebar') {
+      const sidebarMode = this.detectMode()
+      this.mode = sidebarMode
+      if (sidebarMode === 'none' && !this.deps.isWatchlaterSurface()) {
+        this.exitSidebar()
+        this.detachPanel()
+        return
+      }
+      this.exitDock()
+      this.placeSidebar(host)
+      return
+    }
+    this.exitSidebar()
     this.syncDockSurface()
     const mode = this.detectMode()
     this.mode = mode
@@ -210,6 +239,8 @@ export class PanelPlacementController {
     this.placedParent = null
     this.dockWrapper?.remove()
     this.dockWrapper = null
+    this.sidebarWrapper?.remove()
+    this.sidebarWrapper = null
     this.quietObserver?.disconnect()
     this.quietObserver = null
     this.quietObserved = null
@@ -374,6 +405,55 @@ export class PanelPlacementController {
     this.placedParent = null
     const host = this.deps.getHost()
     if (host) host.style.display = 'none'
+  }
+
+  // ---------- 侧栏形态（ADR-0029） ----------
+
+  /**
+   * 侧栏落位：宿主挂进 fixed 右侧 wrapper（非全屏挂 body；真全屏挂 fullscreenElement，
+   * 否则不渲染）。宽度由接线层按视口算，与全屏让位宽度同源。
+   */
+  private placeSidebar(host: HTMLElement): void {
+    const fullscreen = this.deps.getFullscreenElement()
+    const target: Element = fullscreen ?? this.deps.doc().body
+    // 内联 wrapper 若在，先摘除（宿主即将移交侧栏）。
+    if (this.wrapper) this.detachPanel()
+    let wrapper = this.sidebarWrapper
+    if (!wrapper) {
+      wrapper = this.deps.doc().createElement('div')
+      wrapper.id = PANEL_SIDEBAR_ID
+      wrapper.className = PANEL_SIDEBAR_CLASS
+      this.sidebarWrapper = wrapper
+    }
+    wrapper.style.cssText = [
+      'position:fixed',
+      'top:0',
+      'right:0',
+      'bottom:0',
+      'box-sizing:border-box',
+      'pointer-events:none',
+      'z-index:2147483000',
+    ].join(';')
+    wrapper.style.width = `${this.deps.getSidebarWidth()}px`
+    wrapper.style.display = this.deps.panelShown() ? '' : 'none'
+    if (wrapper.parentElement !== target) target.appendChild(wrapper)
+    if (host.parentElement !== wrapper) wrapper.appendChild(host)
+    host.style.display = ''
+    host.style.width = '100%'
+    host.style.height = '100%'
+    if (!this.appMounted) {
+      this.appMounted = true
+      this.deps.mountPanelApp()
+    }
+  }
+
+  /** 退出侧栏形态：摘除 wrapper；宿主隐藏，交给内联落位或下一次形态切换接管。 */
+  private exitSidebar(): void {
+    if (!this.sidebarWrapper) return
+    this.sidebarWrapper.remove()
+    this.sidebarWrapper = null
+    const host = this.deps.getHost()
+    if (host && this.wrapper?.isConnected !== true) host.style.display = 'none'
   }
 
   // ---------- 浮动 dock 兜底 ----------

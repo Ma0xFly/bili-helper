@@ -47,8 +47,9 @@ beforeEach(() => {
   panel.collectError = false
   panel.mode = 'local'
   panelActivity.summaryStatus = 'idle'
-  panelActivity.summaryDoneAt = null
   panelActivity.chatAnswering = false
+  panel.layout = 'inline'
+  panel.collapsed = false
   ui.ads = []
   ui.currentTime = 0
   ui.dark = false
@@ -57,6 +58,7 @@ beforeEach(() => {
   panelActions.summarize = vi.fn()
   panelActions.chat = vi.fn()
   panelActions.retryCollection = vi.fn()
+  panelActions.setLayout = vi.fn()
 })
 
 describe('PanelApp（面板壳）', () => {
@@ -113,9 +115,11 @@ describe('PanelApp（面板壳）', () => {
     expect(rootStyle()).toContain('display: none')
     panel.pageEnabled = true
 
+    // 全屏不再隐藏面板（形态切到 fullscreenElement 内的侧栏，ADR-0029）。
     panel.fullscreen = true
     await nextTick()
-    expect(rootStyle()).toContain('display: none')
+    expect(rootStyle()).not.toContain('display: none')
+    expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('sidebar')
     panel.fullscreen = false
     await nextTick()
     expect(rootStyle()).not.toContain('display: none')
@@ -149,7 +153,7 @@ describe('PanelApp（面板壳）', () => {
     expect(wrapper.find('.bh-markdown').text()).toContain('折叠前的总结')
   })
 
-  it('副标题：默认标题行 / 生成中 / 总结完成相对时间 / 提问流式中', async () => {
+  it('副标题：默认标题行 / 生成中 / 提问流式中（不再显示完成相对时间）', async () => {
     panel.session = makeSession()
     const wrapper = mount(PanelApp)
     expect(wrapper.find('.bh-panel-subtitle').text()).toBe('B站智能助手 · 测试视频')
@@ -159,13 +163,31 @@ describe('PanelApp（面板壳）', () => {
     expect(wrapper.find('.bh-panel-subtitle').text()).toBe('正在阅读视频字幕…')
 
     panelActivity.summaryStatus = 'done'
-    panelActivity.summaryDoneAt = Date.now() - 12_000
     await nextTick()
-    expect(wrapper.find('.bh-panel-subtitle').text()).toMatch(/总结完成于 \d+ 秒前/)
+    expect(wrapper.find('.bh-panel-subtitle').text()).toBe('B站智能助手 · 测试视频')
 
     panelActivity.chatAnswering = true
     await nextTick()
     expect(wrapper.find('.bh-panel-subtitle').text()).toBe('正在回答…')
+  })
+
+  it('形态切换：tab 条按钮请求切换侧栏；侧栏形态渲染 data-layout 且全屏隐藏切换钮', async () => {
+    panel.session = makeSession()
+    const wrapper = mount(PanelApp)
+    expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('inline')
+    expect(wrapper.find('.bh-strip-layout').text()).toBe('侧栏')
+    await wrapper.find('.bh-strip-layout').trigger('click')
+    expect(panelActions.setLayout).toHaveBeenCalledWith('sidebar')
+
+    panel.layout = 'sidebar'
+    await nextTick()
+    expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('sidebar')
+    expect(wrapper.find('.bh-strip-layout').text()).toBe('内嵌')
+
+    panel.fullscreen = true
+    await nextTick()
+    expect(wrapper.find('.bh-root').attributes('data-layout')).toBe('sidebar')
+    expect(wrapper.find('.bh-strip-layout').exists()).toBe(false)
   })
 it('SPA 换视频：session.bvid 变化 → 子 tab 键控重建回空态', async () => {
     panel.session = makeSession('BV1old')

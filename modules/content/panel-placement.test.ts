@@ -12,6 +12,7 @@ import {
   PANEL_DOCK_ID,
   PANEL_HOST_CLASS,
   PANEL_HOST_ID,
+  PANEL_SIDEBAR_ID,
   type PanelPlacementDeps,
 } from './panel-placement'
 
@@ -59,6 +60,9 @@ function makeFixture(overrides: Partial<PanelPlacementDeps> = {}) {
     dom: createDefaultPanelPlacementDom(() => document),
     findVideo: () => env.video,
     panelShown: () => env.shown,
+    getForm: () => 'inline',
+    getFullscreenElement: () => null,
+    getSidebarWidth: () => 360,
     isWatchlaterSurface: () => env.surface,
     getHost: () => host,
     mountPanelApp: () => {
@@ -118,6 +122,7 @@ afterEach(() => {
   activeControllers.length = 0
   document.body.innerHTML = ''
   restoreReadyState()
+  delete (document as unknown as { fullscreenElement?: unknown }).fullscreenElement
   vi.useRealTimers()
 })
 
@@ -622,5 +627,57 @@ describe('isWatchlaterSurfaceHref（已知稍后看面判定）', () => {
     expect(isWatchlaterSurfaceHref('https://www.bilibili.com/')).toBe(false)
     expect(isWatchlaterSurfaceHref('https://www.bilibili.com/?page=Rank')).toBe(false)
     expect(isWatchlaterSurfaceHref('https://www.bilibili.com/video/BV1xx411c7mD/')).toBe(false)
+  })
+})
+
+describe('侧栏形态（ADR-0029）', () => {
+  it('视频页侧栏：宿主挂进 body 的 fixed wrapper，不走内联落位、只挂一次应用', () => {
+    const { controller, host, env } = makeFixture({ getForm: () => 'sidebar' })
+    env.href = VIDEO_HREF
+    controller.tick()
+
+    const wrapper = document.getElementById(PANEL_SIDEBAR_ID)
+    expect(wrapper).not.toBeNull()
+    expect(wrapper!.parentElement).toBe(document.body)
+    expect(wrapper!.contains(host)).toBe(true)
+    expect(host.style.display).toBe('')
+    expect(env.mounts).toBe(1)
+    expect(controller.debugState().sidebarConnected).toBe(true)
+    expect(controller.debugState().inlineConnected).toBe(false)
+  })
+
+  it('非落位面（普通首页）：侧栏也不出现，宿主保持隐藏', () => {
+    const { controller, host } = makeFixture({ getForm: () => 'sidebar' })
+    controller.tick()
+    expect(document.getElementById(PANEL_SIDEBAR_ID)).toBeNull()
+    expect(host.style.display).toBe('none')
+  })
+
+  it('真全屏：侧栏 wrapper 迁进 fullscreenElement（挂 body 不渲染）', () => {
+    const fs = document.createElement('div')
+    document.body.appendChild(fs)
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fs })
+    const { controller, host, env } = makeFixture({
+      getForm: () => 'sidebar',
+      getFullscreenElement: () => fs,
+    })
+    env.href = VIDEO_HREF
+    controller.tick()
+
+    const wrapper = document.getElementById(PANEL_SIDEBAR_ID)!
+    expect(wrapper.parentElement).toBe(fs)
+    expect(fs.contains(host)).toBe(true)
+  })
+
+  it('切回内嵌：侧栏 wrapper 移除', () => {
+    let form: 'inline' | 'sidebar' = 'sidebar'
+    const { controller, env } = makeFixture({ getForm: () => form })
+    env.href = VIDEO_HREF
+    controller.tick()
+    expect(document.getElementById(PANEL_SIDEBAR_ID)).not.toBeNull()
+
+    form = 'inline'
+    controller.tick()
+    expect(document.getElementById(PANEL_SIDEBAR_ID)).toBeNull()
   })
 })
