@@ -277,21 +277,27 @@ export function parseSummarizeResponse(raw: string): SummarizeResult {
   }
   const segments: SummarySegment[] = []
   for (const item of rawSegments) {
-    if (typeof item !== 'object' || item === null) continue
-    const segment = item as Record<string, unknown>
-    const start = typeof segment.start === 'number' ? segment.start : NaN
-    const end = typeof segment.end === 'number' ? segment.end : NaN
-    if (!Number.isFinite(start) || !Number.isFinite(end)) continue
-    if (typeof segment.label !== 'string' || segment.label.trim() === '') continue
-    segments.push({
-      start,
-      end,
-      label: segment.label.trim(),
-      ...parseDigest(segment.digest),
-      ...parsePoints(segment.points, start, end),
-    })
+    const segment = parseSummarySegment(item)
+    if (segment !== null) segments.push(segment)
   }
   return { summary, segments }
+}
+
+/** 单段校验/归一化（完整解析与流式增量解析共用同一口径）；坏段返回 null。 */
+export function parseSummarySegment(item: unknown): SummarySegment | null {
+  if (typeof item !== 'object' || item === null) return null
+  const segment = item as Record<string, unknown>
+  const start = typeof segment.start === 'number' ? segment.start : NaN
+  const end = typeof segment.end === 'number' ? segment.end : NaN
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null
+  if (typeof segment.label !== 'string' || segment.label.trim() === '') return null
+  return {
+    start,
+    end,
+    label: segment.label.trim(),
+    ...parseDigest(segment.digest),
+    ...parsePoints(segment.points, start, end),
+  }
 }
 
 // ---------- 去广告定界提示词与解析 ----------

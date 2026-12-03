@@ -273,6 +273,73 @@ describe('SummaryTab（总结交互）', () => {
     expect(wrapper.find('.bh-panel-empty-title').text()).toBe('让 AI 给你总结一下？')
   })
 
+  it('渐进渲染：onProgress 先显示总结与分段，完成后再换成最终结果', async () => {
+    panel.session = makeSession()
+    ui.summarySegments = []
+    let resolve!: (value: SummarizeResult) => void
+    panelActions.summarize = vi.fn(async (input: SummarizeInput) => {
+      input.onProgress?.({
+        summary: '一句话渐进总结',
+        segments: [{ start: 0, end: 60, label: '第一段' }],
+      })
+      return new Promise<SummarizeResult>((next) => {
+        resolve = next
+      })
+    })
+    const wrapper = mount(SummaryTab)
+
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await nextTick()
+    // 生成中即已渲染总结与 1 个分段，gen-pill 报告已出段数。
+    expect(wrapper.find('.bh-gen-pill').text()).toContain('已出 1 段')
+    expect(wrapper.find('.bh-markdown').text()).toContain('一句话渐进总结')
+    expect(wrapper.findAll('.bh-hl')).toHaveLength(1)
+
+    resolve({
+      summary: '最终总结\n\n- 要点',
+      segments: [
+        { start: 0, end: 60, label: '第一段' },
+        { start: 60, end: 120, label: '第二段' },
+      ],
+    })
+    await flushPromises()
+    expect(panelActivity.summaryStatus).toBe('done')
+    expect(wrapper.find('.bh-gen-pill').exists()).toBe(false)
+    expect(wrapper.findAll('.bh-hl')).toHaveLength(2)
+    expect(wrapper.find('.bh-markdown').text()).toContain('最终总结')
+  })
+
+  it('渐进渲染中停止：保留已收到部分并标注，不写缓存/时间线', async () => {
+    panel.session = makeSession()
+    ui.summarySegments = []
+    panelActions.summarize = vi.fn(async (input: SummarizeInput) => {
+      input.onProgress?.({
+        summary: '已生成的开头',
+        segments: [{ start: 0, end: 30, label: '第一段' }],
+      })
+      // 模拟真实端口：abort 时以 AbortError 收束（组件 catch 里保留渐进部分）。
+      return new Promise<SummarizeResult>((_resolve, reject) => {
+        input.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+          { once: true },
+        )
+      })
+    })
+    const wrapper = mount(SummaryTab)
+
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await nextTick()
+    await wrapper.find('.bh-btn-stop').trigger('click')
+    await nextTick()
+
+    expect(panelActivity.summaryStatus).toBe('idle')
+    expect(wrapper.find('.bh-ask-hint').text()).toContain('已停止生成')
+    expect(wrapper.find('.bh-markdown').text()).toContain('已生成的开头')
+    expect(wrapper.findAll('.bh-hl')).toHaveLength(1)
+    expect(ui.summarySegments).toEqual([])
+  })
+
   it('完成态：Markdown 正文 + 分段时间线（广告标签/区间提示/当前段高亮/点击跳播）', async () => {
     panel.session = makeSession()
     ui.ads = [{ start: 20, end: 40, product_name: '某会员', ad_content: '', confidence: 0.9 }]

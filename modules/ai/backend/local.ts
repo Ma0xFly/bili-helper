@@ -17,6 +17,7 @@ import type {
 } from '../port'
 import { buildChatMessages, buildSummaryMessages, parseSummarizeResponse } from '../prompts'
 import { chatCompletion, chatCompletionStream, withDeadline, type ChatEndpoint } from '../llm/client'
+import { SummaryStreamTracker } from '../summary-stream'
 import { runRagDetect, type DetectHooks } from '../rag/detect'
 import { recordAiFailure, type AiFailureFeature } from '../diagnostics-log'
 
@@ -83,9 +84,14 @@ export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}
         // 走流式而非一次性补全：长回复的非流式连接会被部分网关中途掐断
         // （症状一半截体 → parse 错、连接直切 → network 错）；流式有持续分块，
         // Claude Code 类网关（方舟 Coding 等）按流式设计，不会掐。
-        // 面板暂不消费增量（onChunk 留空），只在收尾解析全文。
+        // 流式正文增量交给进度追踪器做渐进解析（ADR-0031）：面板边收边渲染，收尾仍以全文解析为准。
         const deadline = AbortSignal.timeout(SUMMARIZE_STREAM_TIMEOUT_MS)
         const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline
+        // 渐进进度（ADR-0031）：同一份流里增量解析「一句话总结 + 已完成分段」，
+        // 让面板边收边渲染；最终仍以全文 parseSummarizeResponse 为准。
+        const progressTracker = input.onProgress
+          ? new SummaryStreamTracker((progress) => input.onProgress?.(progress))
+          : null
         // reasoning_effort: none——总结是「按给定字幕做结构化整理」，schema 已约束输出，
         // 关闭思考实测把 47–98s 压到 14–30s（ADR-0028）；端点不认该字段时客户端自动去掉重试。
         const { content, usage } = await chatCompletionStream({
@@ -93,7 +99,7 @@ export function createLocalBackend(settings: AiSettings, hooks: DetectHooks = {}
           messages: buildSummaryMessages(input),
           signal,
           reasoningEffort: 'none',
-          onChunk: () => {},
+          onChunk: (chunk) => { progressTracker?.push(chunk) },
         })
         // 200 但流里解析不出任何内容（错误页/非流式体）：不算成功，别拿空总结糊弄面板。
         if (content.trim() === '') {

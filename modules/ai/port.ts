@@ -75,6 +75,19 @@ export interface SummarizeInput {
   subtitles: Subtitle[]
   danmaku: Danmaku[]
   signal?: AbortSignal
+  /**
+   * 渐进进度回调：本地直连模式在同一请求的流式输出里增量解析，逐段回调（ADR-0031）；
+   * 服务器模式一次性返回、不回调。失败/中止后不会再回调。
+   */
+  onProgress?: (progress: SummaryProgress) => void
+}
+
+/** 总结渐进进度：一句话总结（解析出即给）+ 已完成分段（按输出顺序累计）。 */
+export interface SummaryProgress {
+  /** 已完整解析出的总结正文（模型 JSON 的 summary 字符串；未闭合前没有）。 */
+  summary?: string
+  /** 已完整解析并通过校验的分段（累计，按输出顺序）。 */
+  segments: SummarySegment[]
 }
 
 export interface SummarySegment {

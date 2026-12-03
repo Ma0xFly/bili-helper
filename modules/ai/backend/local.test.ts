@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, type AiSettings } from '../../settings'
-import type { AiChatEvent, AiContext } from '../port'
+import type { AiChatEvent, AiContext, SummaryProgress } from '../port'
 import { createLocalBackend } from './local'
 
 const CONTEXT: AiContext = {
@@ -94,6 +94,37 @@ describe('local summarize（流式聚合）', () => {
     expect((sent.messages as { role: string; content: string }[])[0]?.role).toBe('system')
     expect((sent.messages as { role: string; content: string }[])[0]?.content).toContain('严禁编造')
     expect((sent.messages as { role: string; content: string }[])[1]?.content).toContain('[00:30] 感谢赞助商')
+  })
+
+  it('onProgress 渐进回调：summary 先到、分段随流累积，最终结果仍以全文解析为准', async () => {
+    const content = JSON.stringify({
+      summary: '一句话总结',
+      segments: [
+        { start: 0, end: 10, label: '开场' },
+        { start: 10, end: 20, label: '对比' },
+      ],
+    })
+    // 按小块切 SSE delta：覆盖进度追踪的跨块边界。
+    const chunks: string[] = []
+    for (let i = 0; i < content.length; i += 7) chunks.push(content.slice(i, i + 7))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        sseResponse([
+          ...chunks.map((chunk) => `data: {"choices":[{"delta":{"content":${JSON.stringify(chunk)}}}]}`),
+          'data: [DONE]',
+        ]),
+      ),
+    )
+    const backend = createLocalBackend(settingsOf({}))
+    const progress: SummaryProgress[] = []
+    const result = await backend.summarize({
+      ...SUMMARIZE_INPUT,
+      onProgress: (next) => progress.push(next),
+    })
+    expect(progress[0]?.summary).toBe('一句话总结')
+    expect(progress.at(-1)?.segments.map((segment) => segment.label)).toEqual(['开场', '对比'])
+    expect(result.segments.map((segment) => segment.label)).toEqual(['开场', '对比'])
   })
 
   it('输出非 JSON 时退化：原文整体作为 summary、segments 空', async () => {

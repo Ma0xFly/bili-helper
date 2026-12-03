@@ -8,7 +8,7 @@ import { ui } from '../../../../modules/content/ui-state'
 import { writeSummaryCache } from '../../../../modules/content/summary-cache'
 import { errorInfoFrom } from '../../../../modules/shared/error'
 import type { AiErrorInfo } from '../../../../modules/shared/error'
-import type { SummarizeResult } from '../../../../modules/ai/port'
+import type { SummarizeResult, SummaryProgress } from '../../../../modules/ai/port'
 import {
   adSegmentLabel,
   formatPanelTimestamp,
@@ -26,7 +26,13 @@ import { renderMarkdown } from './render-markdown'
 
 const result = ref<SummarizeResult | null>(null)
 const error = ref<AiErrorInfo | null>(null)
+/** 渐进进度（ADR-0031）：生成中收到的「已完成总结正文 / 已完成分段」，先渲染再等最终结果。 */
+const progressive = ref<SummaryProgress | null>(null)
+/** 用户主动停止时保留已生成部分（不写缓存、不进进度条），只作展示。 */
+const stopped = ref(false)
 let controller: AbortController | null = null
+/** 本次中止是否由用户点「停止生成」触发（区分换视频销毁/超时）。 */
+let stopRequested = false
 /** 本实例是否持有「生成中」状态：只允许自己收束，避免换视频销毁实例时踩掉新实例的标志。 */
 let ownsGeneration = false
 
@@ -35,9 +41,24 @@ const generating = computed(() => panelActivity.summaryStatus === 'generating')
 /** 会话未采集完成：展示骨架占位，生成按钮不可点。 */
 const contextReady = computed(() => panel.session !== null)
 
+/**
+ * 显示源：最终结果优先；生成中显示已渐进到达的内容（一句话总结可能先到、分段逐段出现）。
+ * 没有任何渐进内容前返回 null（模板继续显示骨架）。
+ */
+const displayed = computed<SummarizeResult | null>(() => {
+  if (result.value !== null) return result.value
+  if (!generating.value || progressive.value === null) return null
+  const { summary = '', segments: partialSegments } = progressive.value
+  if (summary.trim() === '' && partialSegments.length === 0) return null
+  return { summary, segments: partialSegments }
+})
+
+/** 生成中已完成的段数（gen-pill 文案用）。 */
+const generatedCount = computed(() => displayed.value?.segments.length ?? 0)
+
 /** 分段时间线 = 总结 segments × 去广告 ads 合并（ui.ads 由去广告链路维护，空 = 纯分段）。 */
 const segments = computed<PanelSegment[]>(() =>
-  result.value ? mergeSegmentsWithAds(result.value.segments, ui.ads) : [],
+  displayed.value ? mergeSegmentsWithAds(displayed.value.segments, ui.ads) : [],
 )
 
 // 非流式能力没有「流已开始」阶段：auto 下看到错误卡 = 服务器失败已回退本地、本地也失败。
@@ -45,14 +66,16 @@ const errorCopy = computed(() =>
   error.value ? panelErrorCopy(error.value, { mode: panel.mode }) : null,
 )
 
-const cleanedSummary = computed(() => (result.value ? renderMarkdown(result.value.summary) : ''))
+const cleanedSummary = computed(() => (displayed.value ? renderMarkdown(displayed.value.summary) : ''))
+/** 有总结正文才渲染摘要卡：渐进早期可能只收到了分段。 */
+const hasSummaryText = computed(() => (displayed.value?.summary.trim() ?? '') !== '')
 
 // ---------- 摘要折叠：默认只显示首段（一句话总结），其余走「展开全文」 ----------
-const summaryParts = computed(() => splitSummaryLead(result.value?.summary ?? ''))
+const summaryParts = computed(() => splitSummaryLead(displayed.value?.summary ?? ''))
 const summaryExpanded = ref(false)
 const summaryHasMore = computed(() => summaryParts.value.rest !== '')
 const cleanedSummaryLead = computed(() =>
-  result.value ? renderMarkdown(summaryParts.value.lead) : '',
+  displayed.value ? renderMarkdown(summaryParts.value.lead) : '',
 )
 
 // ---------- 亮点：分组默认全展开，箭头只折叠组内要点 ----------
@@ -92,15 +115,37 @@ async function generate(): Promise<void> {
   if (!session || generating.value) return
   error.value = null
   result.value = null
+  progressive.value = null
+  stopped.value = false
+  stopRequested = false
+  summaryExpanded.value = false
+  collapsedGroups.value = new Set()
   ownsGeneration = true
   panelActivity.summaryStatus = 'generating'
   controller = new AbortController()
   const signal = controller.signal
+  // 中止时要读的最后一份渐进进度：直接读 ref.value 会被 TS 控制流窄化成 never（赋值在回调里）。
+  let latestProgress: SummaryProgress | null = null
+  // 经函数读取，避免 TS 把「回调里赋值、外层仍按初始 null 窄化」推成 never。
+  const readLatestProgress = (): SummaryProgress | null => latestProgress
   try {
     const { video, subtitles, danmaku } = session.context
-    const generated = await panelActions.summarize({ video, subtitles, danmaku, signal })
+    const generated = await panelActions.summarize({
+      video,
+      subtitles,
+      danmaku,
+      signal,
+      // 渐进渲染：本地直连模式边收边解析回调；服务器模式不回调，仍等完整结果。
+      onProgress: (progress) => {
+        if (signal.aborted) return
+        latestProgress = progress
+        progressive.value = progress
+      },
+    })
     if (signal.aborted) return
     result.value = generated
+    progressive.value = null
+    stopRequested = false
     summaryExpanded.value = false
     collapsedGroups.value = new Set()
     // 提问复用：正文 + 分段（含要点）写进总结缓存（ADR-0030）；章节缓存只留时间线，不含正文。
@@ -116,9 +161,25 @@ async function generate(): Promise<void> {
     ownsGeneration = false
     panelActivity.summaryStatus = 'done'
   } catch (caught) {
-    // 用户点停止：abort 抛错回到空态（总结无部分产物可保留）。
-    if (signal.aborted) return
+    // 用户点停止：保留已渐进渲染出的部分作展示（不写缓存/时间线，不参与提问复用）。
+    if (signal.aborted) {
+      const partial = readLatestProgress()
+      if (
+        stopRequested &&
+        partial !== null &&
+        (partial.summary !== undefined || partial.segments.length > 0)
+      ) {
+        result.value = { summary: partial.summary ?? '', segments: partial.segments }
+        stopped.value = true
+      }
+      stopRequested = false
+      progressive.value = null
+      ownsGeneration = false
+      panelActivity.summaryStatus = 'idle'
+      return
+    }
     ownsGeneration = false
+    progressive.value = null
     error.value = errorInfoFrom(caught)
     panelActivity.summaryStatus = 'idle'
   } finally {
@@ -127,7 +188,8 @@ async function generate(): Promise<void> {
 }
 
 function stop(): void {
-  // 停止 = abort 端口调用的 signal，回到空态；端口保证以 end/异常收束。
+  // 停止 = abort 端口调用的 signal；已收到的渐进内容保留展示（已停止生成，不写缓存/时间线）。
+  stopRequested = true
   ownsGeneration = false
   panelActivity.summaryStatus = 'idle'
   controller?.abort()
@@ -217,10 +279,12 @@ onBeforeUnmount(() => {
   <div class="bh-summary-tab">
     <!-- 生成中：gen-pill（呼吸光球 + 停止生成）+ 骨架流光 -->
     <div v-if="generating" class="bh-gen-pill">
-      <span class="bh-gen-status"><span class="bh-orb-live" aria-hidden="true" />AI 生成中</span>
+      <span class="bh-gen-status">
+        <span class="bh-orb-live" aria-hidden="true" />AI 生成中{{ generatedCount > 0 ? ` · 已出 ${generatedCount} 段` : '' }}
+      </span>
       <button type="button" class="bh-btn-stop" @click="stop">停止生成</button>
     </div>
-    <div v-if="generating" class="bh-card" aria-hidden="true">
+    <div v-if="generating && !displayed" class="bh-card" aria-hidden="true">
       <div class="bh-skeleton w92"></div>
       <div class="bh-skeleton w70"></div>
       <div class="bh-skeleton w82"></div>
@@ -250,9 +314,11 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- 完成态：摘要（默认只露一句话总结，展开看全文） + 亮点（分组可折叠、默认全展开） -->
-    <template v-else-if="result">
-      <div class="bh-card">
+    <!-- 完成/渐进态：摘要（默认只露一句话总结，展开看全文） + 亮点（分组可折叠、默认全展开）；
+         生成中按已到达的分段逐条出现，完成时换成最终结果（同一套模板）。 -->
+    <template v-else-if="displayed">
+      <p v-if="stopped" class="bh-ask-hint">已停止生成，以下为已完成部分（未写入缓存和进度条）</p>
+      <div v-if="hasSummaryText" class="bh-card">
         <div class="bh-summary-body">
           <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->
           <div class="bh-markdown" v-html="summaryExpanded ? cleanedSummary : cleanedSummaryLead"></div>
