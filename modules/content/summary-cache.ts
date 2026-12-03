@@ -11,8 +11,11 @@ import { parseDigest, parsePoints } from '../ai/prompts'
 import { browser } from '../shared/browser'
 
 export const SUMMARY_CACHE_STORAGE_KEY = 'biliHelperSummaryCache'
-/** 缓存视频数上限：按 savedAt 从最旧淘汰（与章节缓存同量级，local 配额友好）。 */
-export const SUMMARY_CACHE_LIMIT = 30
+/**
+ * 缓存视频数上限：按 savedAt 从最旧淘汰。总结只由用户手动触发（多为知识类长视频），
+ * 条目远少于广告检测；100 条 × 约 3–8KB ≈ 1MB 以内，对 storage.local 配额友好（ADR-0032）。
+ */
+export const SUMMARY_CACHE_LIMIT = 100
 
 export interface SummaryCacheEntry {
   bvid: string

@@ -50,6 +50,19 @@ export function formatPanelTimestamp(seconds: number): string {
 }
 
 /** 广告段标题区间提示（EXPERIENCE：广告段标题含区间提示）：无「至」字时补「（至 HH:MM:SS）」。 */
+/** 缓存回显的年龄文案（不跑 ticker，打开时算一次即可）：刚刚/分钟/小时/昨天/天。 */
+export function cacheAgeLabel(savedAt: number, now: number): string {
+  if (!Number.isFinite(savedAt)) return '未知时间'
+  const diff = Math.max(0, now - savedAt)
+  const minutes = Math.floor(diff / 60_000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  const days = Math.floor(hours / 24)
+  return days === 1 ? '昨天' : `${days} 天前`
+}
+
 export function adSegmentLabel(label: string, end: number): string {
   return label.includes('至') ? label : `${label}（至 ${formatPanelTimestamp(end)}）`
 }

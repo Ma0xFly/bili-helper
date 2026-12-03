@@ -249,6 +249,32 @@ describe('SummaryTab（总结交互）', () => {
     expect(ui.summarySegments).toHaveLength(1)
   })
 
+  it('同一视频重开：回显缓存总结与亮点（不自动调模型），可点「重新生成」', async () => {
+    panel.session = makeSession()
+    ui.summarySegments = []
+    await writeSummaryCache('BV1test', 1, '# 缓存总结\n\n缓存正文', [
+      { start: 0, end: 60, label: '缓存段', digest: '旧小结', points: [{ start: 10, text: '缓存要点' }] },
+    ])
+    panelActions.summarize = vi.fn()
+    const wrapper = mount(SummaryTab)
+    await flushPromises()
+
+    // 回显缓存：不调用模型、正文与亮点都在，并显示缓存年龄。
+    expect(panelActions.summarize).not.toHaveBeenCalled()
+    expect(wrapper.find('.bh-markdown').text()).toContain('缓存总结')
+    expect(wrapper.findAll('.bh-hl')).toHaveLength(1)
+    expect(wrapper.find('.bh-cache-note').text()).toContain('总结缓存于')
+    expect(ui.summarySegments).toHaveLength(1)
+
+    // 手动重新生成：清缓存提示、走模型、展示新结果。
+    panelActions.summarize = vi.fn(async () => ({ summary: '# 新总结', segments: [] }))
+    await wrapper.find('.bh-cache-note .bh-link').trigger('click')
+    await flushPromises()
+    expect(panelActions.summarize).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.bh-markdown').text()).toContain('新总结')
+    expect(wrapper.find('.bh-cache-note').exists()).toBe(false)
+  })
+
   it('生成中：gen-pill（AI 生成中/停止生成）+ 骨架；停止 abort 回到空态', async () => {
     panel.session = makeSession()
     let receivedSignal: AbortSignal | null = null

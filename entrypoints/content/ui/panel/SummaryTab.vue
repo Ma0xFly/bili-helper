@@ -2,15 +2,16 @@
 // 总结 tab：空态（声线文案「让 AI 给你总结一下？」）→ 生成中（gen-pill 呼吸光球 + 骨架流光 +
 // 停止生成）→ Markdown 正文（marked + dompurify，v-html 前清洗）+ 分段时间线（与去广告区间合并
 // 打「广告」标签、点击跳播、当前播放段高亮）。总结一律手动点击触发，运行模式不影响生成时机。
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { panel, panelActions, panelActivity } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
-import { writeSummaryCache } from '../../../../modules/content/summary-cache'
+import { readSummaryCache, writeSummaryCache } from '../../../../modules/content/summary-cache'
 import { errorInfoFrom } from '../../../../modules/shared/error'
 import type { AiErrorInfo } from '../../../../modules/shared/error'
 import type { SummarizeResult, SummaryProgress } from '../../../../modules/ai/port'
 import {
   adSegmentLabel,
+  cacheAgeLabel,
   formatPanelTimestamp,
   mergeSegmentsWithAds,
   panelErrorCopy,
@@ -37,6 +38,40 @@ let stopRequested = false
 let ownsGeneration = false
 
 const generating = computed(() => panelActivity.summaryStatus === 'generating')
+
+// ---------- 缓存回显：同一视频重开直接展示上次总结，不重复调用模型（ADR-0032） ----------
+const cachedAt = ref<number | null>(null)
+/** 缓存提示只在「展示的是缓存」时出现；重新生成成功/失败后不再显示。 */
+const cacheNote = computed(() =>
+  cachedAt.value === null ? '' : `总结缓存于 ${cacheAgeLabel(cachedAt.value, Date.now())}`,
+)
+let cacheLoadToken = 0
+
+async function restoreCachedSummary(): Promise<void> {
+  const session = panel.session
+  if (session === null) return
+  const token = ++cacheLoadToken
+  const cached = await readSummaryCache(session.bvid, session.context.video.cid)
+  if (token !== cacheLoadToken) return
+  // 读缓存期间用户已手动生成/已有结果：回显让位，避免覆盖新内容。
+  if (cached === null || generating.value || result.value !== null) return
+  result.value = { summary: cached.summary, segments: cached.segments }
+  cachedAt.value = cached.savedAt
+  // 进度条章节刻度复用同一次缓存（章节缓存与本缓存分开，ADR-0030）。
+  ui.summarySegments = cached.segments
+}
+
+watch(
+  () => panel.session?.bvid ?? null,
+  () => {
+    cacheLoadToken += 1
+    cachedAt.value = null
+    if (generating.value) return
+    result.value = null
+    void restoreCachedSummary()
+  },
+  { immediate: true },
+)
 
 /** 会话未采集完成：展示骨架占位，生成按钮不可点。 */
 const contextReady = computed(() => panel.session !== null)
@@ -118,6 +153,7 @@ async function generate(): Promise<void> {
   progressive.value = null
   stopped.value = false
   stopRequested = false
+  cachedAt.value = null
   summaryExpanded.value = false
   collapsedGroups.value = new Set()
   ownsGeneration = true
@@ -318,6 +354,10 @@ onBeforeUnmount(() => {
          生成中按已到达的分段逐条出现，完成时换成最终结果（同一套模板）。 -->
     <template v-else-if="displayed">
       <p v-if="stopped" class="bh-ask-hint">已停止生成，以下为已完成部分（未写入缓存和进度条）</p>
+      <p v-else-if="cacheNote !== ''" class="bh-cache-note">
+        <span>{{ cacheNote }}</span>
+        <button type="button" class="bh-link" @click="generate">重新生成</button>
+      </p>
       <div v-if="hasSummaryText" class="bh-card">
         <div class="bh-summary-body">
           <!-- eslint-disable-next-line vue/no-v-html -- AI 输出经 marked + dompurify 清洗后注入 -->

@@ -2,7 +2,7 @@
 
 同一视频生成过总结后，切到「提问」追问时，模型只看得到字幕/弹幕/评论原文——已经按知识点整理好的总结不被复用，要等模型重新从原文推断。总结是一次 LLM 调用的产物（花过 token），应当直接成为后续追问的材料。
 
-落地：总结成功时把 Markdown 正文 + 分段（含 digest/points）按 `bvid:cid` 存进 `browser.storage.local` 的 `biliHelperSummaryCache`（30 条 savedAt LRU）；提问前读回，渲染成有界块（标题 + 摘要 ≤4000 字 + 分段 ≤40 条、digest/要点每条 ≤40 字、每段要点 ≤6 条，整块 ≤5000 字符），以 `ChatInput.summaryContext` 附加进上下文首条 user 消息。无缓存时请求形状与行为完全不变；复用只读本地缓存，不额外调用模型。
+落地：总结成功时把 Markdown 正文 + 分段（含 digest/points）按 `bvid:cid` 存进 `browser.storage.local` 的 `biliHelperSummaryCache`（savedAt LRU；ADR-0032 起上限 100 条，并同时用于总结面板回显）；提问前读回，渲染成有界块（标题 + 摘要 ≤4000 字 + 分段 ≤40 条、digest/要点每条 ≤40 字、每段要点 ≤6 条，整块 ≤5000 字符），以 `ChatInput.summaryContext` 附加进上下文首条 user 消息。无缓存时请求形状与行为完全不变；复用只读本地缓存，不额外调用模型。
 
 不合并进现有章节缓存：`biliHelperChapterCache` 只留 start/end/label/digest 给进度条，存正文会放大进度条缓存的体积与读写成本；两套用途、两套归一化，分开键更干净。
 
