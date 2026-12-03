@@ -440,8 +440,8 @@ export class PanelPlacementController {
     if (wrapper.parentElement !== target) target.appendChild(wrapper)
     if (host.parentElement !== wrapper) wrapper.appendChild(host)
     host.style.display = ''
-    host.style.width = '100%'
-    host.style.height = '100%'
+    // 注意：WXT shadow root 的 `:host{all:initial !important}` 会把 host 压回 inline/auto，
+    // 给 host 设 inline 宽高不生效（真机实测）——侧栏高度由 `.bh-root` 的 100vh 负责。
     if (!this.appMounted) {
       this.appMounted = true
       this.deps.mountPanelApp()
