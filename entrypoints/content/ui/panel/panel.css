@@ -4,6 +4,13 @@
    与 key-ask-tab.html（视觉以脊柱为准）。 */
 
 /* ---------- 面板定位与壳 ---------- */
+/* WXT 会给 shadow root 注入 `:host{all:initial !important}`，把宿主恢复成
+   `pointer-events:auto` 的空壳；侧栏收起后这个透明宿主仍会盖住全屏视频右侧一列、
+   吃掉视频/控制条的点击。这里用 `:host(type)`（特异性高于 reset 的 `:host`）压回 none，
+   空白区点击穿透；面板与悬浮球自身有 `pointer-events:auto`，交互不受影响。 */
+:host(bili-helper-panel-anchor) {
+  pointer-events: none !important;
+}
 /* 文档流内联（原版同款）：tab 条 + 面板插在右栏 up 卡之后，随页面滚动、
    把原生内容往下推——面板是右栏的一个 tab，不覆盖任何原生模块。 */
 .bh-panel-root {
@@ -1082,8 +1089,38 @@
 }
 
 .bh-root[data-layout='sidebar'] .bh-panel-body {
+  flex: 1;
   overflow-y: auto;
   min-height: 0;
+}
+
+/* 侧栏：提问 tab 铺满面板——消息区弹性滚动、输入栏钉在最底（内嵌形态保持原滚动行为）。 */
+.bh-root[data-layout='sidebar'] #bh-tabpanel-chat {
+  height: 100%;
+}
+
+.bh-root[data-layout='sidebar'] .bh-chat-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.bh-root[data-layout='sidebar'] .bh-chat-tab .bh-chat-empty {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.bh-root[data-layout='sidebar'] .bh-chat-tab .bh-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+.bh-root[data-layout='sidebar'] .bh-chat-tab .bh-input-bar {
+  margin-top: 12px;
+  flex-shrink: 0;
 }
 
 /* 全屏收起态：右边缘垂直居中的 AI 小悬浮球（点击展开侧栏）。 */
