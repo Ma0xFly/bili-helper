@@ -73,6 +73,11 @@ function selectTab(tab: PanelTab): void {
   activeTab.value = tab
 }
 
+/** 真全屏时面板挂在播放器容器内：滚轮冒泡到 B 站会调音量，面板内滚动不得影响视频。 */
+function onWheel(event: WheelEvent): void {
+  if (panel.fullscreen) event.stopPropagation()
+}
+
 // 键盘 ←/→ 在 tab 间循环（Tab 聚焦 + Enter/Space 切换由原生 button 承担）。
 function onTabKeydown(event: KeyboardEvent): void {
   let next: PanelTab | null = null
@@ -97,6 +102,7 @@ function onTabKeydown(event: KeyboardEvent): void {
     :data-dark="ui.dark ? '' : undefined"
     :data-layout="panel.fullscreen ? 'sidebar' : 'inline'"
     :data-fullscreen="panel.fullscreen ? '' : undefined"
+    @wheel="onWheel"
   >
     <div v-show="visible" class="bh-panel-root">
       <section

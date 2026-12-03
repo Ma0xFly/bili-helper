@@ -249,6 +249,30 @@ describe('SummaryTab（总结交互）', () => {
     expect(ui.summarySegments).toHaveLength(1)
   })
 
+  it('真全屏：面板内滚轮不再冒泡到播放器（不触发 B 站音量）', async () => {
+    panel.session = makeSession()
+    const outer = document.createElement('div')
+    document.body.appendChild(outer)
+    let bubbled = 0
+    outer.addEventListener('wheel', () => { bubbled += 1 })
+    const wrapper = mount(PanelApp, { attachTo: outer })
+    try {
+      panel.fullscreen = false
+      wrapper.find('.bh-root').element.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true }))
+      expect(bubbled).toBe(1)
+
+      // 全屏侧栏在播放器容器内：滚轮被面板拦下，不传到容器（B 站靠它调音量）。
+      panel.fullscreen = true
+      panel.sidebarOpen = true
+      await nextTick()
+      wrapper.find('.bh-root').element.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true }))
+      expect(bubbled).toBe(1)
+    } finally {
+      wrapper.unmount()
+      outer.remove()
+    }
+  })
+
   it('同一视频重开：回显缓存总结与亮点（不自动调模型），可点「重新生成」', async () => {
     panel.session = makeSession()
     ui.summarySegments = []
