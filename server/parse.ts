@@ -3,6 +3,7 @@
 // 只有根形状不合法（不是对象、缺 video.bvid）才判 parse 错（handler 映射为 400）。
 
 import { AiError } from '../modules/shared/error'
+import { SUMMARY_CONTEXT_TOTAL_MAX_CHARS } from '../modules/ai/prompts'
 import type { AdStrategy, AiContext, ChatMessage } from '../modules/ai/port'
 import type { Comment, Danmaku, Subtitle, VideoMeta } from '../modules/video/types'
 
@@ -115,4 +116,17 @@ export function parseChatMessages(value: unknown): ChatMessage[] {
   }
   if (messages.length === 0) throw new AiError('parse', 'messages 里没有可处理的对话轮次')
   return messages
+}
+
+/**
+ * 提问复用的已有总结块（ADR-0030）：客户端已按上限渲染好，服务端只做类型与长度兜底。
+ * 旧客户端不带该字段 → undefined，装配结果与升级前一致；非字符串/空白同样按无缓存处理。
+ */
+export function parseSummaryContext(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '') return undefined
+  return text.length > SUMMARY_CONTEXT_TOTAL_MAX_CHARS
+    ? text.slice(0, SUMMARY_CONTEXT_TOTAL_MAX_CHARS)
+    : text
 }

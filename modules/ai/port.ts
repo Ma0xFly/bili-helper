@@ -110,6 +110,12 @@ export interface ChatMessage {
 export interface ChatInput {
   messages: ChatMessage[]
   context: AiContext
+  /**
+   * 该视频已有总结的有界上下文块（提问复用总结缓存，见 ADR-0030）。
+   * 调用方按需注入：同一视频生成过总结才有值；无缓存/未生成时省略，请求形状与原来一致。
+   * 只影响提问上下文装配，总结/去广告路径不走这个字段。
+   */
+  summaryContext?: string
   signal?: AbortSignal
 }
 

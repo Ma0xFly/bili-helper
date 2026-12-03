@@ -256,7 +256,13 @@ export function createServerBackend(settings: AiSettings): AiBackend {
         response = await fetch(serverUrl(AI_PATHS.chat), {
           method: 'POST',
           headers: headers(),
-          body: JSON.stringify({ messages: input.messages, context: input.context }),
+          body: JSON.stringify({
+            messages: input.messages,
+            context: input.context,
+            // 提问复用总结缓存（ADR-0030）：有缓存才带字段，旧服务端会忽略未知字段，
+            // 请求与响应契约不变；服务端 rebuild 后由 parse 透传进同一份 prompts 装配。
+            ...(input.summaryContext === undefined ? {} : { summaryContext: input.summaryContext }),
+          }),
           signal: input.signal,
         })
       } catch (cause) {

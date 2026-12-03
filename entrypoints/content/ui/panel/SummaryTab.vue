@@ -5,6 +5,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { panel, panelActions, panelActivity } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
+import { writeSummaryCache } from '../../../../modules/content/summary-cache'
 import { errorInfoFrom } from '../../../../modules/shared/error'
 import type { AiErrorInfo } from '../../../../modules/shared/error'
 import type { SummarizeResult } from '../../../../modules/ai/port'
@@ -102,6 +103,14 @@ async function generate(): Promise<void> {
     result.value = generated
     summaryExpanded.value = false
     collapsedGroups.value = new Set()
+    // 提问复用：正文 + 分段（含要点）写进总结缓存（ADR-0030）；章节缓存只留时间线，不含正文。
+    // 写失败静默——缓存是增强，缺了下次提问按无缓存处理，不影响本次展示。
+    void writeSummaryCache(
+      video.bvid,
+      video.cid,
+      generated.summary,
+      generated.segments,
+    ).catch(() => {})
     // 时间线镜像进共享状态：章节接线层监听它 → 持久化缓存 + 与官方看点合并上进度条。
     ui.summarySegments = generated.segments
     ownsGeneration = false

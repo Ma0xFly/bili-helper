@@ -258,6 +258,24 @@ describe('三条契约路径', () => {
     expect(harness.calls.chat[0]?.messages).toEqual([{ role: 'user', content: '讲了什么' }])
   })
 
+  it('chat：summaryContext 透传给能力层；缺省时不带该字段（旧客户端契约不变）', async () => {
+    const harness = await start()
+    await post(harness.baseUrl, '/ai/chat', {
+      messages: [{ role: 'user', content: '讲了什么' }],
+      context: CONTEXT,
+      summaryContext: '## 该视频已有总结（缓存，可直接引用）\n\n入口在 02:00',
+    }).then((response) => response.text())
+    expect(harness.calls.chat[0]?.summaryContext).toContain('入口在 02:00')
+
+    await post(harness.baseUrl, '/ai/chat', {
+      messages: [{ role: 'user', content: '再问' }],
+      context: CONTEXT,
+    }).then((response) => response.text())
+    const second = harness.calls.chat[1]
+    expect(second).toBeDefined()
+    expect('summaryContext' in (second as object)).toBe(false)
+  })
+
   it('chat：首块之前收 end{error} → 回 HTTP 错误而非 SSE（auto 模式的回退前提）', async () => {
     // 服务器上游挂了恰恰是最该回退的场景：如果这时还发 200+SSE，
     // 客户端就认为「流已开始」而永远不回退浏览器直连。

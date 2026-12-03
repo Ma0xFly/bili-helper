@@ -16,6 +16,8 @@ import { ui } from '../../../../modules/content/ui-state'
 import { AiError } from '../../../../modules/shared/error'
 import type { AiContext, ChatHandlers, ChatInput, SummarizeInput, SummarizeResult } from '../../../../modules/ai/port'
 import { isNearBottom, SCROLL_STICK_TOLERANCE_PX } from '../../../../modules/ai/panel-logic'
+import { SUMMARY_CONTEXT_HEADING } from '../../../../modules/ai/prompts'
+import { readSummaryCache, writeSummaryCache } from '../../../../modules/content/summary-cache'
 
 // 每个用例后自动卸载 wrapper：组件实例跨用例残留会让上一用例的实例继续响应 store
 // 变化（v-show/生成态等断言互相污染）。
@@ -230,6 +232,33 @@ describe('SummaryTab（总结交互）', () => {
     const wrapper = mount(SummaryTab)
     expect(wrapper.find('.bh-panel-empty-title').text()).toBe('让 AI 给你总结一下？')
     expect(wrapper.find('.bh-btn-primary').text()).toBe('生成总结')
+  })
+
+  it('总结成功写总结缓存（正文 + 分段含要点），供「提问」复用（ADR-0030）', async () => {
+    panel.session = makeSession()
+    panelActions.summarize = vi.fn(async () => ({
+      summary: '# 一句话总结\n横评结论',
+      segments: [
+        {
+          start: 0,
+          end: 60,
+          label: '开场',
+          digest: '背景介绍',
+          points: [{ start: 10, text: '封面结论' }],
+        },
+      ],
+    }))
+    const wrapper = mount(SummaryTab)
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+
+    // 缓存按 bvid:cid 落库；章节镜像语义不变（ui.summarySegments 仍只拿时间线）。
+    const entry = await readSummaryCache('BV1test', 1)
+    expect(entry?.summary).toBe('# 一句话总结\n横评结论')
+    expect(entry?.segments).toEqual([
+      { start: 0, end: 60, label: '开场', digest: '背景介绍', points: [{ start: 10, text: '封面结论' }] },
+    ])
+    expect(ui.summarySegments).toHaveLength(1)
   })
 
   it('生成中：gen-pill（AI 生成中/停止生成）+ 骨架；停止 abort 回到空态', async () => {
@@ -469,6 +498,43 @@ describe('ChatTab（提问交互）', () => {
       '怎么安利给朋友',
     ])
     expect(wrapper.find('.bh-ask-input').attributes('placeholder')).toBe('问问这期视频…')
+  })
+
+  it('有总结缓存：提问请求带上有界总结块（摘要 + 分段时间码 + 要点）', async () => {
+    panel.session = makeSession()
+    await writeSummaryCache('BV1test', 1, '# 一句话总结\n推荐 A 款降噪耳机', [
+      {
+        start: 65,
+        end: 300,
+        label: '正片',
+        digest: '评测结论',
+        points: [{ start: 120, text: 'A 款胜出' }],
+      },
+    ])
+    const { wrapper, state } = mountWithCapturedChat()
+
+    await wrapper.findAll('.bh-chip')[0]!.trigger('click')
+    await flushPromises()
+    const captured = mustCaptured(state)
+
+    expect(captured.input.summaryContext).toContain(SUMMARY_CONTEXT_HEADING)
+    expect(captured.input.summaryContext).toContain('推荐 A 款降噪耳机')
+    expect(captured.input.summaryContext).toContain('- [01:05–05:00] 正片：评测结论')
+    expect(captured.input.summaryContext).toContain('A 款胜出')
+    // 原有上下文不变：后端仍按 context 自行装配字幕资料。
+    expect(captured.input.context.video.bvid).toBe('BV1test')
+  })
+
+  it('无总结缓存：请求形状与原来一致（不带 summaryContext）', async () => {
+    panel.session = makeSession()
+    const { wrapper, state } = mountWithCapturedChat()
+
+    await wrapper.findAll('.bh-chip')[0]!.trigger('click')
+    await flushPromises()
+    const captured = mustCaptured(state)
+
+    expect('summaryContext' in (captured.input as object)).toBe(false)
+    expect(captured.input.context.video.bvid).toBe('BV1test')
   })
 
   it('chip 点击发送 → start/message{chunk} 逐块渲染 + 打字光标 → end 收束并保留回答 + 溯源 chip 跳播', async () => {

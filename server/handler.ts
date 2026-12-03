@@ -14,7 +14,7 @@ import type { AiCapabilities, AiContext, ChatMessage } from '../modules/ai/port'
 import { createLocalBackend } from '../modules/ai/backend/local'
 import { AiError, errorInfoFrom } from '../modules/shared/error'
 import type { AiErrorInfo } from '../modules/shared/error'
-import { parseChatMessages, parseContext, parseStrategy } from './parse'
+import { parseChatMessages, parseContext, parseStrategy, parseSummaryContext } from './parse'
 import { SSE_HEADERS, sseDone, sseEvent } from './sse'
 
 export const AI_PATHS = {
@@ -294,6 +294,8 @@ export function createRequestHandler(deps: ServerDeps): RequestHandler {
 
       if (path === AI_PATHS.chat) {
         const messages: ChatMessage[] = parseChatMessages(body.messages)
+        // 提问复用总结缓存（ADR-0030）：客户端渲染好的有界块，缺省/空白按无缓存处理。
+        const summaryContext = parseSummaryContext(body.summaryContext)
         // 契约要求「流开始前的失败必须让客户端 reject」——auto 模式据此回退浏览器直连。
         // 但能力层把一切上游失败收敛成 in-band end{error}（它永不 throw）；若照直先发 SSE 200 头，
         // 客户端就永远认为「流已开始」，服务器上游挂了也不会回退——而这恰恰是最该回退的场景
@@ -315,27 +317,35 @@ export function createRequestHandler(deps: ServerDeps): RequestHandler {
           res.on('close', () => activeStreams.delete(res))
         }
         try {
-          await capabilities.chat({ messages, context, signal: controller.signal }, {
-            onEvent: (event) => {
-              // 能力层自己会 emit start；线上只保留服务端这一份，避免客户端看到两个 start。
-              if (event.type === 'start') return
-              if (!headSent) {
-                if (event.type === 'end') {
-                  // 没有任何 message 就收束：带错 → 交给下面的 HTTP 错误分支（触发客户端回退）；
-                  // 不带错 → 空回答，仍按正常 SSE 走完（客户端要看到 end 事件才算收到终止）。
-                  if (event.error) {
-                    preStreamError = event.error
-                  } else {
-                    writeSseHead()
-                    if (canWrite()) res.write(sseEvent(event))
-                  }
-                  return
-                }
-                writeSseHead()
-              }
-              if (canWrite()) res.write(sseEvent(event))
+          await capabilities.chat(
+            {
+              messages,
+              context,
+              ...(summaryContext === undefined ? {} : { summaryContext }),
+              signal: controller.signal,
             },
-          })
+            {
+              onEvent: (event) => {
+                // 能力层自己会 emit start；线上只保留服务端这一份，避免客户端看到两个 start。
+                if (event.type === 'start') return
+                if (!headSent) {
+                  if (event.type === 'end') {
+                    // 没有任何 message 就收束：带错 → 交给下面的 HTTP 错误分支（触发客户端回退）；
+                    // 不带错 → 空回答，仍按正常 SSE 走完（客户端要看到 end 事件才算收到终止）。
+                    if (event.error) {
+                      preStreamError = event.error
+                    } else {
+                      writeSseHead()
+                      if (canWrite()) res.write(sseEvent(event))
+                    }
+                    return
+                  }
+                  writeSseHead()
+                }
+                if (canWrite()) res.write(sseEvent(event))
+              },
+            },
+          )
         } catch (error) {
           // 能力层约定流开始后以 end{error} 收束；这里兜住流开始前的意外，保证终止性。
           if (!headSent) preStreamError = errorInfoFrom(error)

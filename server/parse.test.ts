@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { SUMMARY_CONTEXT_TOTAL_MAX_CHARS } from '../modules/ai/prompts'
 import {
   parseChatMessages,
   parseComments,
@@ -6,6 +7,7 @@ import {
   parseDanmaku,
   parseStrategy,
   parseSubtitles,
+  parseSummaryContext,
   parseVideoMeta,
 } from './parse'
 
@@ -124,5 +126,20 @@ describe('parseChatMessages', () => {
     expect(() => parseChatMessages('nope')).toThrow(/messages/)
     expect(() => parseChatMessages([])).toThrow(/对话轮次/)
     expect(() => parseChatMessages([{ role: 'system', content: 'x' }])).toThrow(/对话轮次/)
+  })
+})
+
+describe('parseSummaryContext（提问复用总结缓存，ADR-0030）', () => {
+  it('只收非空字符串并 trim；缺省/非字符串/空白 → undefined（旧客户端无该字段）', () => {
+    expect(parseSummaryContext('  ## 已有总结  ')).toBe('## 已有总结')
+    expect(parseSummaryContext(undefined)).toBeUndefined()
+    expect(parseSummaryContext(null)).toBeUndefined()
+    expect(parseSummaryContext(123)).toBeUndefined()
+    expect(parseSummaryContext('   \n ')).toBeUndefined()
+  })
+
+  it('超长按服务端上限截断（客户端已限 5000，兜底防旧版/恶意请求撑 token）', () => {
+    const text = parseSummaryContext('x'.repeat(SUMMARY_CONTEXT_TOTAL_MAX_CHARS + 100))
+    expect(text).toHaveLength(SUMMARY_CONTEXT_TOTAL_MAX_CHARS)
   })
 })

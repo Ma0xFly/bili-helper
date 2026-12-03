@@ -9,6 +9,9 @@ import { panel, panelActions, panelActivity } from '../../../../modules/content/
 import { errorInfoFrom } from '../../../../modules/shared/error'
 import type { AiErrorInfo } from '../../../../modules/shared/error'
 import type { AiChatEvent, ChatMessage } from '../../../../modules/ai/port'
+import type { VideoMeta } from '../../../../modules/video/types'
+import { renderCachedSummaryContext } from '../../../../modules/ai/prompts'
+import { readSummaryCache } from '../../../../modules/content/summary-cache'
 import {
   buildContextUserMessage,
   CHAT_TURN_LIMIT,
@@ -133,6 +136,23 @@ function handleEvent(event: AiChatEvent, generation: number): void {
   }
 }
 
+/**
+ * 「提问」复用该视频的总结缓存（ADR-0030）：按当前视频 bvid/cid 读缓存并渲染有界上下文块。
+ * 无缓存 / cid 未就绪 / 读失败一律返回 undefined，请求形状回到原来；只读本地缓存，不额外调模型。
+ */
+async function readCachedSummaryContext(video: VideoMeta): Promise<string | undefined> {
+  try {
+    const cached = await readSummaryCache(video.bvid, video.cid)
+    if (!cached) return undefined
+    const block = renderCachedSummaryContext(cached)
+    if (block === '') return undefined
+    console.info(`[bili-helper] 提问复用总结缓存：${block.length} 字`)
+    return block
+  } catch {
+    return undefined
+  }
+}
+
 async function send(question: string): Promise<void> {
   const session = panel.session
   const text = question.trim()
@@ -160,8 +180,16 @@ async function send(question: string): Promise<void> {
     CHAT_TURN_LIMIT,
   )
   try {
+    // 读缓存后再发请求：无缓存时 inputs 与原来逐字段一致；读缓存不影响可中止语义。
+    const summaryContext = await readCachedSummaryContext(session.context.video)
+    if (generation !== streamGeneration || controller.signal.aborted) return
     await panelActions.chat(
-      { messages: history.value.slice(1), context: session.context, signal: controller.signal },
+      {
+        messages: history.value.slice(1),
+        context: session.context,
+        ...(summaryContext === undefined ? {} : { summaryContext }),
+        signal: controller.signal,
+      },
       { onEvent: (event) => handleEvent(event, generation) },
     )
   } catch (caught) {

@@ -211,6 +211,30 @@ describe('server chat（SSE 透传）', () => {
     ])
   })
 
+  it('summaryContext 随 chat 请求透传；没有缓存时不带该字段（旧服务端兼容）', async () => {
+    const fetchMock = vi.fn(async () => sseResponse(['data: {"type":"end"}']))
+    vi.stubGlobal('fetch', fetchMock)
+    const backend = createServerBackend(settingsOf({}))
+    await backend.chat(
+      {
+        messages: [{ role: 'user', content: '问' }],
+        context: CONTEXT,
+        summaryContext: '## 该视频已有总结（缓存，可直接引用）\n\n入口在 02:00',
+      },
+      { onEvent: () => {} },
+    )
+    const body = JSON.parse(String(fetchCall(fetchMock).init?.body))
+    expect(body.summaryContext).toContain('入口在 02:00')
+    expect(body.context.video).toEqual(CONTEXT.video)
+
+    fetchMock.mockClear()
+    await backend.chat(
+      { messages: [{ role: 'user', content: '问' }], context: CONTEXT },
+      { onEvent: () => {} },
+    )
+    expect('summaryContext' in JSON.parse(String(fetchCall(fetchMock).init?.body))).toBe(false)
+  })
+
   it('服务端 end.error 透传', async () => {
     vi.stubGlobal(
       'fetch',

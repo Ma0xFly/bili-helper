@@ -57,6 +57,10 @@ const CHAT_SYSTEM_PROMPT = [
   '4. 不要输出道歉、免责声明之类的多余文字。',
 ].join('\n')
 
+/** 有总结缓存时追加的引用规则；无缓存时不追加，system 提示词与升级前逐字节一致。 */
+const CACHED_SUMMARY_SYSTEM_RULE =
+  '5. 下文若给出「该视频已有总结（缓存）」，可以直接引用其中的结论、分段与要点（它来自同一期视频的总结）；但仍不得编造总结里没有的信息。'
+
 /** 把端口上下文渲染成提示词正文：标题 + 字幕（带时间码）+ 弹幕 + 评论。 */
 export function renderAiContext(context: AiContext): string {
   const parts: string[] = []
@@ -84,6 +88,72 @@ export function renderAiContext(context: AiContext): string {
   return parts.join('\n\n')
 }
 
+// ---------- 提问复用已有总结（ADR-0030） ----------
+
+/** 已有总结块的标题：模型可见，写明可直接引用，避免它把缓存当外部知识拒答。 */
+export const SUMMARY_CONTEXT_HEADING = '## 该视频已有总结（缓存，可直接引用）'
+/** 摘要正文截断上限（字符）：缓存是复用的旁证，不是无限上下文。 */
+export const SUMMARY_CONTEXT_SUMMARY_MAX_CHARS = 4000
+/** 整块字符上限：摘要 + 分段 + 要点一起卡死，防止 token 爆。 */
+export const SUMMARY_CONTEXT_TOTAL_MAX_CHARS = 5000
+/** 分段条数上限。 */
+export const SUMMARY_CONTEXT_SEGMENTS_MAX = 40
+/** 每段最多列出的要点数（与总结解析的 6 条/段对齐）。 */
+export const SUMMARY_CONTEXT_POINTS_PER_SEGMENT_MAX = 6
+/** 分段标题 / digest / 单条要点的单行字符上限。 */
+export const SUMMARY_CONTEXT_LINE_MAX_CHARS = 40
+
+export interface CachedSummaryContextInput {
+  summary: string
+  segments: SummarySegment[]
+}
+
+/** 单行归一：折叠空白；超长截断补省略号（保证结果 ≤ maxChars，模型看到一行一句）。 */
+function oneLineText(value: string, maxChars: number): string {
+  const text = value.replace(/\s+/g, ' ').trim()
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+/**
+ * 把总结缓存渲染成「提问」用的有界上下文块；空摘要返回空串（调用方据此视为无缓存）。
+ * 分段/要点逐行按剩余预算追加：整行放不下就停，宁缺不截半行；块总长恒 ≤ 5000 字符。
+ */
+export function renderCachedSummaryContext(input: CachedSummaryContextInput): string {
+  const summary = input.summary.trim().slice(0, SUMMARY_CONTEXT_SUMMARY_MAX_CHARS)
+  if (summary === '') return ''
+  let block = `${SUMMARY_CONTEXT_HEADING}\n\n${summary}`
+  const sectionHeader = '\n\n### 分段'
+  const lines: string[] = []
+  let size = block.length + sectionHeader.length
+  for (const segment of input.segments.slice(0, SUMMARY_CONTEXT_SEGMENTS_MAX)) {
+    const label = oneLineText(segment.label, SUMMARY_CONTEXT_LINE_MAX_CHARS)
+    if (label === '') continue
+    const digest =
+      typeof segment.digest === 'string'
+        ? oneLineText(segment.digest, SUMMARY_CONTEXT_LINE_MAX_CHARS)
+        : ''
+    let line = `- [${formatTimecode(segment.start)}–${formatTimecode(segment.end)}] ${label}`
+    if (digest !== '') line += `：${digest}`
+    if (size + line.length + 1 > SUMMARY_CONTEXT_TOTAL_MAX_CHARS) break
+    size += line.length + 1
+    lines.push(line)
+    for (const point of (segment.points ?? []).slice(0, SUMMARY_CONTEXT_POINTS_PER_SEGMENT_MAX)) {
+      const text = oneLineText(point.text, SUMMARY_CONTEXT_LINE_MAX_CHARS)
+      if (text === '') continue
+      const pointLine = `  - [${formatTimecode(point.start)}] ${text}`
+      if (size + pointLine.length + 1 > SUMMARY_CONTEXT_TOTAL_MAX_CHARS) break
+      size += pointLine.length + 1
+      lines.push(pointLine)
+    }
+  }
+  if (lines.length > 0) block += `${sectionHeader}\n${lines.join('\n')}`
+  // 兜底硬上限：正常走不到，防御未来改渲染规则时把 token 预算撑破。
+  return block.length > SUMMARY_CONTEXT_TOTAL_MAX_CHARS
+    ? block.slice(0, SUMMARY_CONTEXT_TOTAL_MAX_CHARS)
+    : block
+}
+
 export function buildSummaryMessages(input: SummarizeInput): OpenAiChatMessage[] {
   const context = renderAiContext({
     video: input.video,
@@ -102,13 +172,23 @@ export function buildSummaryMessages(input: SummarizeInput): OpenAiChatMessage[]
 
 export function buildChatMessages(input: ChatInput): OpenAiChatMessage[] {
   const contextText = renderAiContext(input.context)
+  // 已有总结块也是「资料」的一部分（ADR-0030）：与字幕/弹幕/评论装同一条 user 消息，
+  // 多轮追问时资料仍在最前、不被稀释；无缓存时 summaryContext 缺省，拼装结果与原来完全一致。
+  const summaryContext = input.summaryContext?.trim() ?? ''
+  const materialParts = [contextText, summaryContext].filter((part) => part !== '')
   // 上下文单独作为一条 user 消息装载：多轮追问时资料仍在最前，回答约束不被后续轮次稀释。
   const contextMessage =
-    contextText === ''
+    materialParts.length === 0
       ? '（本期视频没有可用的字幕/弹幕/评论资料，回答时请注明资料不足）'
-      : `以下是本期视频的资料，你的回答只能依据这些资料：\n\n${contextText}`
+      : `以下是本期视频的资料，你的回答只能依据这些资料：\n\n${materialParts.join('\n\n')}`
   const messages: OpenAiChatMessage[] = [
-    { role: 'system', content: CHAT_SYSTEM_PROMPT },
+    {
+      role: 'system',
+      content:
+        summaryContext === ''
+          ? CHAT_SYSTEM_PROMPT
+          : `${CHAT_SYSTEM_PROMPT}\n${CACHED_SUMMARY_SYSTEM_RULE}`,
+    },
     { role: 'user', content: contextMessage },
   ]
   for (const message of input.messages) {

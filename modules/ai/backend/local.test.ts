@@ -144,6 +144,29 @@ describe('local chat（直连流式转 SSE 事件）', () => {
     ])
   })
 
+  it('summaryContext 拼进上下文首条 user 消息（提问复用总结缓存），轮次与其它资料不受影响', async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      sseResponse(['data: {"choices":[{"delta":{"content":"好"}}]}', 'data: [DONE]']),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const backend = createLocalBackend(settingsOf({}))
+    await backend.chat(
+      {
+        messages: [{ role: 'user', content: '精华片段在哪？' }],
+        context: CONTEXT,
+        summaryContext: '## 该视频已有总结（缓存，可直接引用）\n\n推荐 A 款',
+      },
+      { onEvent: () => {} },
+    )
+    const sent = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
+    const messages = sent.messages as { role: string; content: string }[]
+    expect(messages).toHaveLength(3)
+    expect(messages[1]?.content).toContain('## 该视频已有总结（缓存，可直接引用）')
+    expect(messages[1]?.content).toContain('推荐 A 款')
+    expect(messages[1]?.content).toContain('[00:30] 感谢赞助商')
+    expect(messages[2]?.content).toBe('精华片段在哪？')
+  })
+
   it('401 错误以 end{error auth} 收尾，不悬挂', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => sseResponse([], 401)))
     const backend = createLocalBackend(settingsOf({}))

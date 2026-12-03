@@ -7,8 +7,14 @@ import {
   parseDetectAdResponse,
   parseSummarizeResponse,
   renderAiContext,
+  renderCachedSummaryContext,
+  SUMMARY_CONTEXT_HEADING,
+  SUMMARY_CONTEXT_LINE_MAX_CHARS,
+  SUMMARY_CONTEXT_SEGMENTS_MAX,
+  SUMMARY_CONTEXT_SUMMARY_MAX_CHARS,
+  SUMMARY_CONTEXT_TOTAL_MAX_CHARS,
 } from './prompts'
-import type { AiContext } from './port'
+import type { AiContext, SummarySegment } from './port'
 
 const CONTEXT: AiContext = {
   video: { bvid: 'BV1xx411c7mD', cid: 1, title: '降噪耳机横评', duration: 600 },
@@ -281,5 +287,151 @@ describe('parseDetectAdResponse（先 JSON 后宽松；解析失败即空）', (
     const result = parseDetectAdResponse('抱歉，我无法判断。', 600, (excerpt) => calls.push(excerpt))
     expect(result).toEqual([])
     expect(calls).toEqual(['抱歉，我无法判断。'])
+  })
+})
+
+// ---------- 提问复用已有总结（ADR-0030） ----------
+
+const CACHED_SUMMARY = {
+  summary: '# 一句话总结\n横评八款降噪耳机，推荐 A 款。\n\n- 核心结论：A 款降噪最深',
+  segments: [
+    {
+      start: 0,
+      end: 65,
+      label: '开场',
+      digest: '介绍横评背景。',
+      points: [
+        { start: 10, text: '封面结论' },
+        { start: 30, text: '评测维度' },
+      ],
+    },
+    { start: 65, end: 300, label: '正片' },
+  ] satisfies SummarySegment[],
+}
+
+describe('renderCachedSummaryContext（提问复用总结缓存）', () => {
+  it('标题 + 摘要正文 + 分段（mm:ss 时间码、label、digest、段内要点）', () => {
+    const block = renderCachedSummaryContext(CACHED_SUMMARY)
+    expect(block).toContain(SUMMARY_CONTEXT_HEADING)
+    expect(block).toContain('横评八款降噪耳机')
+    expect(block).toContain('- [00:00–01:05] 开场：介绍横评背景。')
+    expect(block).toContain('  - [00:10] 封面结论')
+    expect(block).toContain('  - [00:30] 评测维度')
+    expect(block).toContain('- [01:05–05:00] 正片')
+  })
+
+  it('空/空白摘要返回空串（调用方视为无缓存）；分段空也不影响正文', () => {
+    expect(renderCachedSummaryContext({ summary: '   ', segments: [] })).toBe('')
+    expect(renderCachedSummaryContext({ summary: '', segments: CACHED_SUMMARY.segments })).toBe('')
+  })
+
+  it('摘要截断到 4000 字，整块 ≤5000 字符', () => {
+    const block = renderCachedSummaryContext({
+      summary: 'a'.repeat(SUMMARY_CONTEXT_SUMMARY_MAX_CHARS + 500),
+      segments: [],
+    })
+    expect(block).toContain('a'.repeat(SUMMARY_CONTEXT_SUMMARY_MAX_CHARS))
+    expect(block).not.toContain('a'.repeat(SUMMARY_CONTEXT_SUMMARY_MAX_CHARS + 1))
+    expect(block.length).toBeLessThanOrEqual(SUMMARY_CONTEXT_TOTAL_MAX_CHARS)
+  })
+
+  it('分段最多 40 条、每段要点最多 6 条', () => {
+    const segments: SummarySegment[] = Array.from({ length: SUMMARY_CONTEXT_SEGMENTS_MAX + 10 }, (_unused, index) => ({
+      start: index * 60,
+      end: index * 60 + 60,
+      label: `段${index}`,
+    }))
+    segments[0]!.points = Array.from({ length: 10 }, (_unused, index) => ({
+      start: index,
+      text: `要点${index}`,
+    }))
+    const block = renderCachedSummaryContext({ summary: '短总结', segments })
+    expect(block.match(/^- \[/gm)).toHaveLength(SUMMARY_CONTEXT_SEGMENTS_MAX)
+    expect(block.match(/^ {2}- \[/gm)).toHaveLength(6)
+    expect(block).not.toContain('段50')
+  })
+
+  it('单行文本（label/digest/要点）折行归一且每条 ≤40 字；超长补省略号', () => {
+    const block = renderCachedSummaryContext({
+      summary: '短总结',
+      segments: [
+        {
+          start: 0,
+          end: 60,
+          label: '标题\n带换行',
+          digest: 'd'.repeat(SUMMARY_CONTEXT_LINE_MAX_CHARS + 20),
+          points: [{ start: 5, text: `p\n\t${'p'.repeat(SUMMARY_CONTEXT_LINE_MAX_CHARS + 20)}` }],
+        },
+      ],
+    })
+    expect(block).toContain('- [00:00–01:00] 标题 带换行：')
+    expect(block).toContain(`${'d'.repeat(SUMMARY_CONTEXT_LINE_MAX_CHARS - 1)}…`)
+    expect(block).not.toContain('d'.repeat(SUMMARY_CONTEXT_LINE_MAX_CHARS))
+    expect(block).toContain(`  - [00:05] p ${'p'.repeat(SUMMARY_CONTEXT_LINE_MAX_CHARS - 3)}…`)
+  })
+
+  it('超大输入仍受整块 5000 字符上限约束（长摘要 + 40 段长要点）', () => {
+    const segments: SummarySegment[] = Array.from({ length: 40 }, (_unused, index) => ({
+      start: index * 60,
+      end: index * 60 + 60,
+      label: `段${index}`,
+      digest: '摘'.repeat(200),
+      points: Array.from({ length: 6 }, (_unused, pointIndex) => ({
+        start: pointIndex,
+        text: '点'.repeat(200),
+      })),
+    }))
+    const block = renderCachedSummaryContext({ summary: '总'.repeat(4000), segments })
+    expect(block.length).toBeLessThanOrEqual(SUMMARY_CONTEXT_TOTAL_MAX_CHARS)
+  })
+})
+
+describe('提问装配复用总结缓存', () => {
+  it('summaryContext 拼进上下文首条 user 消息（仍在字幕/弹幕/评论之后、轮次之前）', () => {
+    const summaryContext = renderCachedSummaryContext(CACHED_SUMMARY)
+    const messages = buildChatMessages({
+      messages: [{ role: 'user', content: '总结里推荐的型号？' }],
+      context: CONTEXT,
+      summaryContext,
+    })
+    expect(messages.map((message) => message.role)).toEqual(['system', 'user', 'user'])
+    // system 规则只在有缓存时追加（无缓存时提示词与升级前逐字节一致）。
+    expect(messages[0]?.content).toContain('该视频已有总结')
+    const contextMessage = messages[1]?.content ?? ''
+    expect(contextMessage).toContain('以下是本期视频的资料')
+    expect(contextMessage).toContain('评论：')
+    expect(contextMessage).toContain(SUMMARY_CONTEXT_HEADING)
+    expect(contextMessage.indexOf('评论：')).toBeLessThan(contextMessage.indexOf(SUMMARY_CONTEXT_HEADING))
+    // 装配顺序不变：会话轮次在上下文消息之后，结论不被稀释。
+    expect(messages[2]?.content).toBe('总结里推荐的型号？')
+  })
+
+  it('没有已有总结时上下文消息与原来一致（不含该块，system 也不追加引用规则）', () => {
+    const messages = buildChatMessages({ messages: [], context: CONTEXT })
+    expect(messages[0]?.content).not.toContain('该视频已有总结')
+    expect(messages[1]?.content).not.toContain(SUMMARY_CONTEXT_HEADING)
+    expect(messages[1]?.content).toContain('只能依据这些资料')
+  })
+
+  it('上下文资料为空但有总结缓存：不出现「没有可用资料」占位', () => {
+    const emptyContext: AiContext = {
+      video: { bvid: 'BV1xx411c7mD', cid: 1, title: '', duration: 0 },
+      subtitles: [],
+      danmaku: [],
+      comments: [],
+    }
+    const messages = buildChatMessages({
+      messages: [],
+      context: emptyContext,
+      summaryContext: renderCachedSummaryContext({ summary: '只有总结', segments: [] }),
+    })
+    const contextMessage = messages[1]?.content ?? ''
+    expect(contextMessage).not.toContain('没有可用的字幕/弹幕/评论资料')
+    expect(contextMessage).toContain('只有总结')
+  })
+
+  it('总结请求路径不读取总结缓存（SummarizeInput 无该字段）', () => {
+    const messages = buildSummaryMessages({ ...CONTEXT })
+    expect(messages[1]?.content ?? '').not.toContain(SUMMARY_CONTEXT_HEADING)
   })
 })
