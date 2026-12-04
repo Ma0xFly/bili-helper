@@ -148,6 +148,12 @@ export class PanelPlacementController {
 
   /** 失效清理置位：置位后周期拍全部早退（getHost 仍返回脱离 DOM 的宿主，不能让它重新落位）。 */
   private disposed = false
+  /** 侧栏 wrapper 是否由内联 wrapper 变身而来（退出时还原插回原位，宿主全程不断连）。 */
+  private wrapperAsSidebar = false
+  /** 退出侧栏但内联锚点暂不可用：保留原 wrapper（隐藏但不断连）等落位接管，避免重挂载/丢滚动。 */
+  private parkedSidebarWrapper: HTMLDivElement | null = null
+  /** 进全屏前内联面板的视口矩形：退出时先把 wrapper 钉在原位显示，避免面板消失/重注入感。 */
+  private inlineRect: { left: number; top: number; width: number; height: number } | null = null
 
   private mode: PanelPlacementMode = 'none'
 
@@ -183,6 +189,9 @@ export class PanelPlacementController {
     if (this.disposed) return
     const host = this.deps.getHost()
     if (!host) return
+    // 兜底：B 站重排右栏时可能把我们插在其中的 wrapper 整体销毁（面板已挂载过才会发生）。
+    // 宿主一旦断连，先钉回进全屏前的视口位置（固定覆盖层）保住内容与滚动，再等落位接管。
+    if (!host.isConnected) this.rescueDetachedHost(host)
     // 门 1（全模式共用）：整页 load 完成（原版 ug 语义）。
     if (this.deps.doc().readyState !== 'complete') {
       this.detachPanel()
@@ -234,6 +243,9 @@ export class PanelPlacementController {
    *  并置位 disposed 让后续周期拍早退——否则 1.5s 后空壳会被重新插回。 */
   dispose(): void {
     this.disposed = true
+    this.wrapperAsSidebar = false
+    this.parkedSidebarWrapper?.remove()
+    this.parkedSidebarWrapper = null
     this.resetPanelAnchorState()
     this.wrapper?.remove()
     this.wrapper = null
@@ -301,6 +313,7 @@ export class PanelPlacementController {
     // 门 3：右栏 600ms 静止（12s 超时兜底；原版 mg）。
     if (!this.quietGateOpen()) return
     if (this.wrapper?.isConnected && this.placedParent !== null) {
+      if (host.parentElement !== this.wrapper) this.wrapper.appendChild(host)
       host.style.display = ''
       return
     }
@@ -334,6 +347,7 @@ export class PanelPlacementController {
     // 静止门（评论探针门跳过：列表页无 #commentapp）。
     if (!this.quietGateOpen()) return
     if (this.wrapper?.isConnected && this.placedParent !== null) {
+      if (host.parentElement !== this.wrapper) this.wrapper.appendChild(host)
       host.style.display = ''
       return
     }
@@ -391,19 +405,63 @@ export class PanelPlacementController {
     if (!this.appMounted) {
       this.appMounted = true
       this.deps.mountPanelApp()
+      // 原版首次淡入：插入后 800ms 内无人再动 opacity 才现身。
+      this.deps.timers.setTimeout(() => {
+        if (this.wrapper === wrapper && wrapper.style.opacity !== '1') {
+          wrapper.style.opacity = '1'
+        }
+      }, PANEL_FADE_IN_MS)
+    } else {
+      // 已挂载面板的重落位（全屏往返 / SPA 过渡）：直接显示。再淡入一次会让用户以为
+      // 面板被重新注入加载（状态其实一直在），因此只在首次落位保留淡入。
+      wrapper.style.opacity = '1'
     }
-    // 原版淡入：插入后 800ms 内无人再动 opacity 才现身。
-    this.deps.timers.setTimeout(() => {
-      if (this.wrapper === wrapper && wrapper.style.opacity !== '1') {
-        wrapper.style.opacity = '1'
-      }
-    }, PANEL_FADE_IN_MS)
+    // 宿主已搬进新 wrapper：清掉退出侧栏时保留的隐藏空壳。
+    if (this.parkedSidebarWrapper !== null && this.parkedSidebarWrapper !== wrapper) {
+      this.parkedSidebarWrapper.remove()
+      this.parkedSidebarWrapper = null
+    }
+  }
+
+  /** 落位节点被 B 站整体重建、宿主断连时的兜底：钉回最后一次内联矩形，内容/滚动不丢。 */
+  private rescueDetachedHost(host: HTMLElement): void {
+    if (!this.appMounted) return
+    const r = this.inlineRect
+    if (!r) return
+    const wrapper = this.deps.doc().createElement('div')
+    wrapper.id = PANEL_HOST_ID
+    wrapper.className = PANEL_HOST_CLASS
+    wrapper.style.cssText = [
+      'position:fixed',
+      `left:${r.left}px`,
+      `top:${r.top}px`,
+      `width:${r.width}px`,
+      `height:${r.height}px`,
+      'margin:0',
+      'z-index:2147483000',
+      'opacity:1',
+    ].join(';')
+    this.deps.doc().body.appendChild(wrapper)
+    wrapper.appendChild(host)
+    host.style.display = ''
+    this.parkedSidebarWrapper = wrapper
   }
 
   private detachPanel(): void {
     this.wrapper?.remove()
     this.wrapper = null
     this.placedParent = null
+    this.sidebarWrapper?.remove()
+    this.sidebarWrapper = null
+    this.wrapperAsSidebar = false
+    this.inlineRect = null
+    // 注意：parkedSidebarWrapper 不在这里摘除。退出全屏的瞬时失位（右栏重建中）会走到
+    // detachPanel——保留隐藏 wrapper（宿主仍连着）等落位回填，避免断连 1.4s + 重新挂载感。
+    // 真正的清理在 insertInlineWrapper（宿主搬进新 wrapper 后）与 dispose。
+    if (this.parkedSidebarWrapper) {
+      this.parkedSidebarWrapper.style.visibility = 'hidden'
+      return
+    }
     const host = this.deps.getHost()
     if (host) host.style.display = 'none'
   }
@@ -417,15 +475,37 @@ export class PanelPlacementController {
   private placeSidebar(host: HTMLElement): void {
     const fullscreen = this.deps.getFullscreenElement()
     const target: Element = fullscreen ?? this.deps.doc().body
-    // 内联 wrapper 若在，先摘除（宿主即将移交侧栏）。
-    if (this.wrapper) this.detachPanel()
     let wrapper = this.sidebarWrapper
-    if (!wrapper) {
-      wrapper = this.deps.doc().createElement('div')
-      wrapper.id = PANEL_SIDEBAR_ID
-      wrapper.className = PANEL_SIDEBAR_CLASS
+    if (!wrapper && this.parkedSidebarWrapper) {
+      // 再次进全屏但内联落位还没接管：直接复用隐藏的过渡 wrapper，宿主依旧不搬家。
+      wrapper = this.parkedSidebarWrapper
+      this.parkedSidebarWrapper = null
+      this.wrapperAsSidebar = true
       this.sidebarWrapper = wrapper
     }
+    if (!wrapper && this.wrapper) {
+      // 内联 wrapper 直接变身侧栏：宿主不搬家，滚动位置/已生成内容/组件实例全程不断连。
+      // 先记下当前视口矩形，退出全屏时把 wrapper 钉回原位，过渡期间面板不消失。
+      const r = this.wrapper.getBoundingClientRect()
+      this.inlineRect = {
+        left: Math.max(0, r.left),
+        top: Math.max(0, r.top),
+        width: Math.max(1, r.width),
+        height: Math.max(1, Math.min(r.height, window.innerHeight)),
+      }
+      wrapper = this.wrapper
+      this.wrapper = null
+      this.placedParent = null
+      this.wrapperAsSidebar = true
+      this.sidebarWrapper = wrapper
+    }
+    if (!wrapper) {
+      wrapper = this.deps.doc().createElement('div')
+      this.sidebarWrapper = wrapper
+      this.wrapperAsSidebar = false
+    }
+    wrapper.id = PANEL_SIDEBAR_ID
+    wrapper.className = PANEL_SIDEBAR_CLASS
     wrapper.style.cssText = [
       'position:fixed',
       'top:0',
@@ -448,12 +528,46 @@ export class PanelPlacementController {
     }
   }
 
-  /** 退出侧栏形态：摘除 wrapper；宿主隐藏，交给内联落位或下一次形态切换接管。 */
+  /**
+   * 退出侧栏形态：若侧栏 wrapper 是从内联 wrapper 变来的（且原锚点还在），
+   * 直接还原成内联 wrapper 插回原位——宿主全程不离开 DOM，滚动/内容/组件状态零丢失。
+   * 原锚点已随 B 站重排消失时退回旧行为：摘除 wrapper，交给内联落位重建（800ms 淡入兜底）。
+   */
   private exitSidebar(): void {
     if (!this.sidebarWrapper) return
-    this.sidebarWrapper.remove()
+    const wrapper = this.sidebarWrapper
     this.sidebarWrapper = null
     const host = this.deps.getHost()
+    if (this.wrapperAsSidebar) {
+      // 从内联变来：不搬宿主，先把 wrapper 钉回进全屏前的视口位置显示（固定定位覆盖层），
+      // 等内联落位就绪再把宿主搬进正式 wrapper。过渡期间面板不消失、内部滚动/内容原样。
+      wrapper.id = PANEL_HOST_ID
+      wrapper.className = PANEL_HOST_CLASS
+      // 全屏元素（播放器容器）在退出全屏时可能被 B 站整体重建，过渡壳必须挪到 body 上，
+      // 否则 wrapper 会连同宿主一起被销毁——这正是「退出全屏面板重新注入」的根因。
+      if (wrapper.parentElement !== this.deps.doc().body) this.deps.doc().body.appendChild(wrapper)
+      const r = this.inlineRect
+      if (r) {
+        wrapper.style.cssText = [
+          'position:fixed',
+          `left:${r.left}px`,
+          `top:${r.top}px`,
+          `width:${r.width}px`,
+          `height:${r.height}px`,
+          'margin:0',
+          'z-index:2147483000',
+          'opacity:1',
+        ].join(';')
+      } else {
+        // 没有记录到内联矩形（直接从全屏形态挂起的面板）：隐藏但保持连接。
+        wrapper.style.cssText = 'position:fixed;top:0;right:0;width:400px;height:100vh;visibility:hidden'
+      }
+      this.parkedSidebarWrapper = wrapper
+      this.wrapperAsSidebar = false
+      return
+    }
+    wrapper.remove()
+    this.wrapperAsSidebar = false
     if (host && this.wrapper?.isConnected !== true) host.style.display = 'none'
   }
 

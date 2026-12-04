@@ -430,6 +430,8 @@ export default defineContentScript({
     function resetPanelSession(): void {
       panel.session = null
       panel.collectError = false
+      // 换视频：全屏侧栏回到收起态（同一视频内进/出全屏不重置）。
+      panel.sidebarOpen = false
       ui.currentTime = 0
       ui.ads = []
     }
@@ -695,8 +697,7 @@ export default defineContentScript({
 
     const onFullscreenChange = (): void => {
       panel.fullscreen = window.document.fullscreenElement !== null
-      // 退出全屏：侧栏回到收起态（下次全屏默认只显示悬浮球）。
-      if (!panel.fullscreen) panel.sidebarOpen = false
+      // 侧栏开合状态跨全屏切换保留（同一视频内进/出全屏不重置）；换视频时在 resetPanelSession 复位。
       const host = uiMount?.shadowHost
       if (host) {
         const fullscreen = window.document.fullscreenElement

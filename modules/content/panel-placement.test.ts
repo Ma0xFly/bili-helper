@@ -681,3 +681,38 @@ describe('侧栏形态（ADR-0029）', () => {
     expect(document.getElementById(PANEL_SIDEBAR_ID)).toBeNull()
   })
 })
+
+describe('全屏往返：面板实例不重挂载（ADR-0029 补充）', () => {
+  it('内嵌 → 侧栏 → 内嵌：wrapper 变身复用、宿主全程不搬家、应用只挂一次', () => {
+    let form: 'inline' | 'sidebar' = 'inline'
+    const { controller, host, env } = makeFixture({ getForm: () => form })
+    env.href = VIDEO_HREF
+    buildVideoPage()
+    addCommentsProbe()
+    controller.tick() // 记录锚点
+    env.nowMs += 700
+    controller.tick() // 内联落位
+    const inlineWrapper = document.getElementById(PANEL_HOST_ID)!
+    expect(inlineWrapper.contains(host)).toBe(true)
+    const mountsAfterInline = env.mounts
+    expect(mountsAfterInline).toBe(1)
+
+    // 进全屏：内联 wrapper 原地变身侧栏 wrapper，宿主不搬家、不重挂应用。
+    form = 'sidebar'
+    controller.tick()
+    const sidebarWrapper = document.getElementById(PANEL_SIDEBAR_ID)!
+    expect(sidebarWrapper).toBe(inlineWrapper)
+    expect(sidebarWrapper.contains(host)).toBe(true)
+    expect(env.mounts).toBe(mountsAfterInline)
+
+    // 退出全屏：宿主先被钉在过渡壳里（仍连接），内联就绪后搬进正式 wrapper，不重挂应用。
+    form = 'inline'
+    controller.tick()
+    expect(host.isConnected).toBe(true)
+    env.nowMs += 700
+    controller.tick()
+    expect(env.mounts).toBe(mountsAfterInline)
+    expect(host.isConnected).toBe(true)
+    expect(document.getElementById(PANEL_HOST_ID)).not.toBeNull()
+  })
+})
