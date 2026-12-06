@@ -731,19 +731,20 @@ describe('SummaryTab（定位当前段）', () => {
     return { wrapper, host }
   }
 
-  it('无分段 / 无当前播放段：不渲染定位按钮（不提供死控件）', async () => {
+  it('无分段：不渲染定位按钮（不提供死控件）', async () => {
     panel.session = makeSession()
     panelActions.summarize = vi.fn(async () => ({ summary: 's', segments: [] }))
-    const empty = mount(SummaryTab)
-    await empty.find('.bh-btn-primary').trigger('click')
+    const wrapper = mount(SummaryTab)
+    await wrapper.find('.bh-btn-primary').trigger('click')
     await flushPromises()
-    expect(empty.find('.bh-hl-locate').exists()).toBe(false)
+    expect(wrapper.find('.bh-hl-locate').exists()).toBe(false)
+  })
 
+  it('有分段但没有当前播放段：不渲染定位按钮', async () => {
     const { wrapper } = await mountWithSegments()
     ui.currentTime = 1000 // 播放位置在所有分段之后：没有“当前段”
     await nextTick()
     expect(wrapper.find('.bh-hl-locate').exists()).toBe(false)
-    void empty
   })
 
   it('当前段存在：亮点标题行出现可访问的定位按钮', async () => {
@@ -753,7 +754,8 @@ describe('SummaryTab（定位当前段）', () => {
 
     const button = wrapper.find('.bh-sum-h .bh-hl-locate')
     expect(button.exists()).toBe(true)
-    expect(button.attributes('aria-label')).toBe('定位到当前播放段')
+    // 可访问名必须包含可见文字（label in name），不能只有一个更长的同义标签。
+    expect(button.attributes('aria-label')).toContain('定位当前段')
     expect(button.element.tagName).toBe('BUTTON')
   })
 

@@ -16,6 +16,4 @@
 
 ## Amended (2026-12-06)
 
-全屏往返保留滚动上下文：浏览器在搬宿主/改布局时会把滚动容器清零。面板壳在 `panel.fullscreen` 翻转的同一拍（Vue `flush:'sync'` watcher，早于 `panel-placement.tick()` 搬 DOM）用 `[data-panel-scroll]` 标记捕获 `.bh-panel-body` 与提问消息列表的 `scrollTop`，过渡一帧后写回；新布局更短时夹到新上限。进全屏时若侧栏是收起态（面板 `display:none`，真实浏览器写 `scrollTop` 无效），记忆保留到点悬浮球展开侧栏、面板重新可见时再恢复；换视频（`bvid` 变化）清空记忆并回顶。
-
-总结「亮点」标题行的「定位当前段」按钮只滚动面板、不 seek 视频：目标卡已完整可见时不制造跳动，否则把被越过的边对齐到视口留白处（`modules/content/panel-scroll.ts` 的 `nearestScrollTop` 纯几何，夹 `[0, maxScroll]`，零高度视口退化为上对齐）。jsdom 无布局，几何与记忆在 `panel-scroll.test.ts`、按钮可见性/滚动结果/全屏往返恢复在 `panel.test.ts` 覆盖；真机滚动 clamp 走 `docs/manual-test.md` #17 手工项，不新增 e2e 框架。
+全屏往返保留滚动上下文：搬宿主/改布局会让浏览器把滚动容器清零，面板壳在 `panel.fullscreen` 翻转的同一拍捕获 `.bh-panel-body` 与提问消息列表的 `scrollTop`，过渡一帧后写回。进全屏时侧栏若收起（面板没有布局盒，写 `scrollTop` 不生效），记忆保留到展开侧栏、面板重新可见时再恢复；新布局更短时夹到新上限，换视频（`bvid` 变化）清空回顶。

@@ -21,6 +21,7 @@ import {
   trimChatHistory,
 } from '../../../../modules/ai/panel-logic'
 import type { Citation } from '../../../../modules/ai/panel-logic'
+import { PANEL_SCROLL_KEY_CHAT } from '../../../../modules/content/panel-scroll'
 import { renderMarkdown } from './render-markdown'
 
 /** 预置推荐问题（EXPERIENCE 微文案表）。 */
@@ -299,7 +300,7 @@ onBeforeUnmount(() => {
         v-if="messages.length > 0 || answering || streamError"
         ref="listEl"
         class="bh-chat-scroll"
-        data-panel-scroll="chat"
+        :data-panel-scroll="PANEL_SCROLL_KEY_CHAT"
         :aria-busy="answering ? 'true' : undefined"
         @scroll="onScroll"
       >

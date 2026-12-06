@@ -22,12 +22,12 @@ import {
   addUserCorpusEntries,
   addUserCorpusEntry,
 } from '../../../../modules/ai/rag/user-corpus'
-import { renderMarkdown } from './render-markdown'
 import {
   findPanelScrollContainer,
   nearestScrollTop,
   PANEL_LOCATE_PADDING_PX,
 } from '../../../../modules/content/panel-scroll'
+import { renderMarkdown } from './render-markdown'
 
 const result = ref<SummarizeResult | null>(null)
 const error = ref<AiErrorInfo | null>(null)
@@ -447,7 +447,7 @@ onBeforeUnmount(() => {
             v-if="canLocate"
             type="button"
             class="bh-hl-locate"
-            aria-label="定位到当前播放段"
+            aria-label="定位当前段：滚动到正在播放的分段"
             @click="locateCurrent"
           >
             定位当前段

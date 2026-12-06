@@ -15,11 +15,12 @@ import { panel, panelActivity, panelActions } from '../../../../modules/content/
 import { ui } from '../../../../modules/content/ui-state'
 import {
   capturePanelScroll,
+  PANEL_SCROLL_KEY_BODY,
   resetPanelScroll,
   restorePanelScroll,
   runAfterPanelScrollFrame,
 } from '../../../../modules/content/panel-scroll'
-import type { PanelScrollMemory } from '../../../../modules/content/panel-scroll'
+import type { PanelScrollSnapshot } from '../../../../modules/content/panel-scroll'
 import { browser } from '../../../../modules/shared/browser'
 import './panel.css'
 
@@ -57,12 +58,12 @@ const activeTab = ref<PanelTab>('summary')
 /** 面板壳根：滚动记忆按标记属性收集 .bh-panel-body / .bh-chat-scroll。 */
 const shellEl = ref<HTMLElement | null>(null)
 /** 全屏翻转时捕获、过渡后写回的滚动位置；null = 没有待恢复内容。 */
-let scrollMemory: PanelScrollMemory | null = null
+let scrollMemory: PanelScrollSnapshot | null = null
 
 /** 全屏切换会搬宿主，浏览器会把滚动容器清零：在 panel.fullscreen 翻转的同一拍先记下。 */
 function captureScrollForFormChange(): void {
   const captured = capturePanelScroll(shellEl.value)
-  scrollMemory = Object.keys(captured).length > 0 ? captured : null
+  scrollMemory = Object.keys(captured.positions).length > 0 ? captured : null
 }
 
 /**
@@ -92,7 +93,8 @@ watch(
   { flush: 'sync' },
 )
 
-// 进全屏时面板先收起为悬浮球：滚动位置等到展开侧栏、面板重新可见时再恢复。
+// 进全屏且侧栏处于收起态时面板是悬浮球（display:none）：滚动位置等到展开侧栏、
+// 面板重新可见时再恢复（真实浏览器对无布局盒的元素写 scrollTop 不生效）。
 watch(
   () => panel.sidebarOpen,
   (open) => {
@@ -205,7 +207,7 @@ function onTabKeydown(event: KeyboardEvent): void {
             </button>
           </div>
         </header>
-        <div class="bh-panel-body" data-panel-scroll="body">
+        <div class="bh-panel-body" :data-panel-scroll="PANEL_SCROLL_KEY_BODY">
           <!-- 采集硬失败（视频元数据取不到）：错误态 + 重试按钮（单源失败已拼部分上下文不算失败） -->
           <div v-if="panel.collectError && !panel.session" class="bh-feedback error" role="alert">
             <div class="bh-feedback-body">

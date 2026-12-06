@@ -7,6 +7,8 @@ import {
   findPanelScrollContainer,
   nearestScrollTop,
   PANEL_SCROLL_ATTR,
+  PANEL_SCROLL_KEY_BODY,
+  PANEL_SCROLL_KEY_CHAT,
   resetPanelScroll,
   restorePanelScroll,
 } from './panel-scroll'
@@ -14,9 +16,9 @@ import {
 function makeRoot(): { root: HTMLElement; body: HTMLElement; chat: HTMLElement } {
   document.body.innerHTML = `
     <div class="bh-root">
-      <div class="bh-panel-body" ${PANEL_SCROLL_ATTR}="body">
+      <div class="bh-panel-body" ${PANEL_SCROLL_ATTR}="${PANEL_SCROLL_KEY_BODY}">
         <div class="bh-hl-list"><div class="bh-hl">当前段</div></div>
-        <div class="bh-chat-scroll" ${PANEL_SCROLL_ATTR}="chat"></div>
+        <div class="bh-chat-scroll" ${PANEL_SCROLL_ATTR}="${PANEL_SCROLL_KEY_CHAT}"></div>
         <div class="unmarked"></div>
       </div>
     </div>`
@@ -122,18 +124,21 @@ describe('面板滚动记忆（capture / restore / reset）', () => {
     chat.scrollTop = 40
     ;(root.querySelector('.unmarked') as HTMLElement).scrollTop = 999
 
-    expect(capturePanelScroll(root)).toEqual({ body: 260, chat: 40 })
+    expect(capturePanelScroll(root)).toEqual({
+      positions: { body: 260, chat: 40 },
+      stuckToBottom: [],
+    })
   })
 
   it('恢复：把捕获值原样写回（布局重置后可还原）', () => {
     const { root, body, chat } = makeRoot()
     body.scrollTop = 260
     chat.scrollTop = 40
-    const memory = capturePanelScroll(root)
+    const snapshot = capturePanelScroll(root)
     body.scrollTop = 0
     chat.scrollTop = 0
 
-    restorePanelScroll(root, memory)
+    restorePanelScroll(root, snapshot)
     expect(body.scrollTop).toBe(260)
     expect(chat.scrollTop).toBe(40)
   })
@@ -143,17 +148,39 @@ describe('面板滚动记忆（capture / restore / reset）', () => {
     Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 400 })
     Object.defineProperty(body, 'clientHeight', { configurable: true, value: 100 })
 
-    restorePanelScroll(root, { body: 900 })
+    restorePanelScroll(root, { positions: { body: 900 }, stuckToBottom: [] })
     expect(body.scrollTop).toBe(300)
+  })
+
+  it('捕获时贴底的容器：恢复按新底端对齐（自动滚底不被误判成用户上滚）', () => {
+    const { root, chat } = makeRoot()
+    Object.defineProperty(chat, 'scrollHeight', { configurable: true, value: 400 })
+    Object.defineProperty(chat, 'clientHeight', { configurable: true, value: 100 })
+    chat.scrollTop = 300 // 贴底
+
+    const snapshot = capturePanelScroll(root)
+    expect(snapshot.stuckToBottom).toEqual([PANEL_SCROLL_KEY_CHAT])
+
+    // 退出全屏后视口变高：可滚上限只剩 150，仍应贴着新底端而不是停在旧绝对值。
+    Object.defineProperty(chat, 'scrollHeight', { configurable: true, value: 250 })
+    Object.defineProperty(chat, 'clientHeight', { configurable: true, value: 100 })
+    restorePanelScroll(root, snapshot)
+    expect(chat.scrollTop).toBe(150)
   })
 
   it('恢复：缺失容器 / 空记忆 / null 根都是无操作（不抛错）', () => {
     const { root, body } = makeRoot()
     body.scrollTop = 30
-    expect(() => restorePanelScroll(root, { gone: 99 })).not.toThrow()
+    expect(() =>
+      restorePanelScroll(root, { positions: { gone: 99 }, stuckToBottom: [] }),
+    ).not.toThrow()
     expect(body.scrollTop).toBe(30)
-    expect(() => restorePanelScroll(null, { body: 99 })).not.toThrow()
-    expect(() => restorePanelScroll(root, {})).not.toThrow()
+    expect(() =>
+      restorePanelScroll(null, { positions: { body: 99 }, stuckToBottom: [] }),
+    ).not.toThrow()
+    expect(() =>
+      restorePanelScroll(root, { positions: {}, stuckToBottom: [] }),
+    ).not.toThrow()
   })
 
   it('reset：换视频时把各滚动容器回落顶部', () => {

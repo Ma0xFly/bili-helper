@@ -10,14 +10,27 @@
 // 用稳定标记属性而不是 DOM 引用：宿主不重建时元素虽在，但收集/恢复按标记键更抗落位层结构变化；
 // 容器缺失（如聊天列表还没出现）就是无操作，不把滚动位置当强契约。
 
+import { isNearBottom } from '../ai/panel-logic'
+
 /** 面板内滚动容器的稳定标记：值为记忆键（body=总结/面板主体，chat=提问消息列表）。 */
 export const PANEL_SCROLL_ATTR = 'data-panel-scroll'
+
+/** 滚动记忆键常量：标记属性值、组件模板与测试共用，避免 magic string 漂移。 */
+export const PANEL_SCROLL_KEY_BODY = 'body'
+export const PANEL_SCROLL_KEY_CHAT = 'chat'
 
 /** 定位当前段时目标卡与视口上下沿留出的呼吸距离（px）。 */
 export const PANEL_LOCATE_PADDING_PX = 12
 
 /** 每个标记容器的滚动位置；键 = PANEL_SCROLL_ATTR 的值。 */
 export type PanelScrollMemory = Record<string, number>
+
+export interface PanelScrollSnapshot {
+  /** 键 → scrollTop。 */
+  positions: PanelScrollMemory
+  /** 捕获时贴底的容器键：视口形状变化后按底端还原，保持「用户没上滚」的语义。 */
+  stuckToBottom: string[]
+}
 
 export interface NearestScrollTopInput {
   /** 容器当前 scrollTop。 */
@@ -66,8 +79,24 @@ export function nearestScrollTop(input: NearestScrollTopInput): number {
     next = targetBottom - viewportHeight + padding
   }
 
-  const maxScroll = input.maxScroll === undefined ? Infinity : Math.max(0, input.maxScroll)
-  return Math.max(0, Math.min(next, maxScroll))
+  return clampScrollTop(next, input.maxScroll)
+}
+
+/** 统一夹到 [0, maxScroll]；maxScroll 缺省表示不夹上界。 */
+function clampScrollTop(value: number, maxScroll: number | undefined): number {
+  const upper = maxScroll === undefined ? Infinity : Math.max(0, maxScroll)
+  return Math.max(0, Math.min(value, upper))
+}
+
+/** 标记容器清单（root 内的后代；缺失/空 root 返回空数组）。 */
+function markedScrollContainers(root: ParentNode | null): Array<[string, HTMLElement]> {
+  if (root === null) return []
+  const containers: Array<[string, HTMLElement]> = []
+  root.querySelectorAll<HTMLElement>(`[${PANEL_SCROLL_ATTR}]`).forEach((el) => {
+    const key = el.getAttribute(PANEL_SCROLL_ATTR) ?? ''
+    if (key !== '') containers.push([key, el])
+  })
+  return containers
 }
 
 /** 从元素自身向上找最近的带标记滚动容器；找不到返回 null。 */
@@ -81,37 +110,45 @@ export function findPanelScrollContainer(start: Element | null): HTMLElement | n
 }
 
 /** 捕获面板内所有标记容器的 scrollTop（缺失容器不在结果里）。 */
-export function capturePanelScroll(root: ParentNode | null): PanelScrollMemory {
-  const memory: PanelScrollMemory = {}
-  if (root === null) return memory
-  root.querySelectorAll<HTMLElement>(`[${PANEL_SCROLL_ATTR}]`).forEach((el) => {
-    const key = el.getAttribute(PANEL_SCROLL_ATTR) ?? ''
-    if (key !== '') memory[key] = el.scrollTop
-  })
-  return memory
+export function capturePanelScroll(root: ParentNode | null): PanelScrollSnapshot {
+  const positions: PanelScrollMemory = {}
+  const stuckToBottom: string[] = []
+  for (const [key, el] of markedScrollContainers(root)) {
+    positions[key] = el.scrollTop
+    // 真实浏览器里 scrollHeight/clientHeight 可测量时才有“贴底”语义；jsdom/未布局元素两者都是 0，
+    // 此时不标记——否则会把任意位置都当贴底，反而毁掉滚动位置本身。
+    if (
+      el.scrollHeight > 0 &&
+      isNearBottom(el.scrollTop, el.clientHeight, el.scrollHeight)
+    ) {
+      stuckToBottom.push(key)
+    }
+  }
+  return { positions, stuckToBottom }
 }
 
 /** 把捕获值写回标记容器；容器缺失/记忆缺失均跳过，内容变短时夹到新上限。 */
-export function restorePanelScroll(root: ParentNode | null, memory: PanelScrollMemory): void {
-  if (root === null) return
-  root.querySelectorAll<HTMLElement>(`[${PANEL_SCROLL_ATTR}]`).forEach((el) => {
-    const key = el.getAttribute(PANEL_SCROLL_ATTR) ?? ''
-    const value = memory[key]
-    if (key === '' || value === undefined) return
+export function restorePanelScroll(root: ParentNode | null, snapshot: PanelScrollSnapshot): void {
+  const stuck = new Set(snapshot.stuckToBottom)
+  for (const [key, el] of markedScrollContainers(root)) {
     const maxScroll = el.scrollHeight - el.clientHeight
+    if (stuck.has(key)) {
+      // 捕获时用户贴着底（例如流式回答自动滚底中）：布局换高矮后按新底端还原，
+      // 不能把旧绝对值搬过来——否则中间位置会被误判成“用户上滚”，自动滚底停摆。
+      el.scrollTop = clampScrollTop(maxScroll, maxScroll)
+      continue
+    }
+    const value = snapshot.positions[key]
+    if (value === undefined) continue
     // jsdom / 未布局元素 scrollHeight、clientHeight 都是 0：不当成“内容短到只能滚 0”，
     // 只写回捕获值；真实浏览器对超界值会自行夹住，显式 maxScroll 只处理可测量的变短场景。
-    const top = maxScroll > 0 ? Math.min(value, maxScroll) : value
-    el.scrollTop = Math.max(0, top)
-  })
+    el.scrollTop = clampScrollTop(value, maxScroll > 0 ? maxScroll : undefined)
+  }
 }
 
 /** 换视频等“该回顶”的场景：所有标记容器 scrollTop 归零。 */
 export function resetPanelScroll(root: ParentNode | null): void {
-  if (root === null) return
-  root.querySelectorAll<HTMLElement>(`[${PANEL_SCROLL_ATTR}]`).forEach((el) => {
-    el.scrollTop = 0
-  })
+  for (const [, el] of markedScrollContainers(root)) el.scrollTop = 0
 }
 
 /** 过渡后一帧再恢复：给落位层搬完宿主、浏览器完成 clamp 的机会。 */
