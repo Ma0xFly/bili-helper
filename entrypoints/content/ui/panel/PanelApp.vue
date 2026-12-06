@@ -85,6 +85,8 @@ function clearScrollMemory(): void {
     clearTimeout(scrollMemoryExpiry)
     scrollMemoryExpiry = null
   }
+  // 追踪值同样丢弃：换视频后不能把上一支视频的最后位置当兜底，否则清零后的翻转拍会被它拉回旧位置。
+  for (const key of Object.keys(lastKnownScroll)) delete lastKnownScroll[key]
 }
 
 /** 可见时才起兜底过期；隐藏时保留记忆，等展开侧栏再恢复。 */

@@ -337,6 +337,24 @@ describe('PanelApp（全屏往返滚动记忆）', () => {
     expect(body.scrollTop).toBe(300)
   })
 
+  it('换视频清掉追踪值：新视频翻转拍不会被上一支视频的最后位置拉回', async () => {
+    panel.session = makeSession('BV1old')
+    panel.sidebarOpen = true
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 350
+    body.dispatchEvent(new Event('scroll')) // 上一支视频读到中部：壳的追踪值记下 350
+
+    panel.session = makeSession('BV1new') // 换视频：待恢复目标与追踪值都要清空
+    await nextTick()
+    expect(body.scrollTop).toBe(0) // resetPanelScroll 回顶
+
+    panel.fullscreen = true
+    await nextTick()
+    runFrame()
+    expect(body.scrollTop).toBe(0)
+  })
+
   it('多轮全屏往返：每次落位搬动清零后都恢复，不会在第二/三次回到顶部', async () => {
     panel.session = makeSession()
     panel.sidebarOpen = true
