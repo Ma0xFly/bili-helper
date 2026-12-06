@@ -152,6 +152,18 @@ describe('面板滚动记忆（capture / restore / reset）', () => {
     expect(body.scrollTop).toBe(300)
   })
 
+  it('捕获：实时读数为 0 时用最后已知位置兜底（浏览器先清零再派发 fullscreenchange）', () => {
+    const { root, body } = makeRoot()
+    body.scrollTop = 0
+    expect(
+      capturePanelScroll(root, { fallbackPositions: { [PANEL_SCROLL_KEY_BODY]: 260 } }).positions,
+    ).toEqual({ [PANEL_SCROLL_KEY_BODY]: 260, [PANEL_SCROLL_KEY_CHAT]: 0 })
+    // 用户真的在顶部：追踪值也是 0，不误恢复。
+    expect(
+      capturePanelScroll(root, { fallbackPositions: { [PANEL_SCROLL_KEY_BODY]: 0 } }).positions,
+    ).toEqual({ [PANEL_SCROLL_KEY_BODY]: 0, [PANEL_SCROLL_KEY_CHAT]: 0 })
+  })
+
   it('捕获时贴底的容器：恢复按新底端对齐（自动滚底不被误判成用户上滚）', () => {
     const { root, chat } = makeRoot()
     Object.defineProperty(chat, 'scrollHeight', { configurable: true, value: 400 })

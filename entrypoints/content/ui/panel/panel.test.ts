@@ -322,6 +322,21 @@ describe('PanelApp（全屏往返滚动记忆）', () => {
     expect(body.scrollTop).toBe(240)
   })
 
+  it('浏览器在 fullscreenchange 之前就清零：用最后追踪到的位置捕获', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 300
+    body.dispatchEvent(new Event('scroll')) // 用户滚到中部（壳的滚动追踪）
+    body.scrollTop = 0 // 真机实测：退出全屏时浏览器先清零，再派发 fullscreenchange
+
+    panel.fullscreen = true
+    await nextTick()
+    runFrame()
+    expect(body.scrollTop).toBe(300)
+  })
+
   it('多轮全屏往返：每次落位搬动清零后都恢复，不会在第二/三次回到顶部', async () => {
     panel.session = makeSession()
     panel.sidebarOpen = true

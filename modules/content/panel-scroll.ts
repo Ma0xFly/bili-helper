@@ -116,17 +116,27 @@ export function findPanelScrollContainer(start: Element | null): HTMLElement | n
 }
 
 /** 捕获面板内所有标记容器的 scrollTop（缺失容器不在结果里）。 */
-export function capturePanelScroll(root: ParentNode | null): PanelScrollSnapshot {
+export function capturePanelScroll(
+  root: ParentNode | null,
+  options?: {
+    /**
+     * 实时读数为 0 时的回退值（壳从 scroll 事件追踪的最后已知位置）。
+     * 退出全屏时浏览器会先清掉滚动再派发 fullscreenchange——翻转拍读到的 0 是假值，
+     * 用最后一次追踪到的位置兜底；用户真的滚到顶时追踪值同样是 0，不会被误恢复。
+     */
+    fallbackPositions?: PanelScrollMemory
+  },
+): PanelScrollSnapshot {
   const positions: PanelScrollMemory = {}
   const stuckToBottom: string[] = []
   for (const [key, el] of markedScrollContainers(root)) {
-    positions[key] = el.scrollTop
+    const live = el.scrollTop
+    const fallback = options?.fallbackPositions?.[key]
+    const top = live === 0 && fallback !== undefined && fallback > 0 ? fallback : live
+    positions[key] = top
     // 真实浏览器里 scrollHeight/clientHeight 可测量时才有“贴底”语义；jsdom/未布局元素两者都是 0，
     // 此时不标记——否则会把任意位置都当贴底，反而毁掉滚动位置本身。
-    if (
-      el.scrollHeight > 0 &&
-      isNearBottom(el.scrollTop, el.clientHeight, el.scrollHeight)
-    ) {
+    if (el.scrollHeight > 0 && isNearBottom(top, el.clientHeight, el.scrollHeight)) {
       stuckToBottom.push(key)
     }
   }

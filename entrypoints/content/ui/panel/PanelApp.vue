@@ -8,7 +8,7 @@
 // SPA 换视频按 session.bvid 键控子 tab 自复位（Vue 重建，状态回空态）。
 // 隐藏走 v-show：不卸载 tab 子树，跨全屏开合/隐藏保留各 tab 已生成内容与生成态。
 // 视觉 token 全部来自 overlay.css 变量（零裸 hex），亮暗随 [data-dark]（沿用现有两套主题）。
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import SummaryTab from './SummaryTab.vue'
 import ChatTab from './ChatTab.vue'
 import { panel, panelActivity, panelActions } from '../../../../modules/content/panel-state'
@@ -21,7 +21,7 @@ import {
   restorePanelScroll,
   runAfterPanelScrollFrame,
 } from '../../../../modules/content/panel-scroll'
-import type { PanelScrollSnapshot } from '../../../../modules/content/panel-scroll'
+import type { PanelScrollMemory, PanelScrollSnapshot } from '../../../../modules/content/panel-scroll'
 import { browser } from '../../../../modules/shared/browser'
 import './panel.css'
 
@@ -61,6 +61,12 @@ const shellEl = ref<HTMLElement | null>(null)
 /** 全屏翻转时捕获、过渡后写回的滚动位置；null = 没有待恢复内容。 */
 let scrollMemory: PanelScrollSnapshot | null = null
 let scrollMemoryExpiry: ReturnType<typeof setTimeout> | null = null
+/**
+ * 壳从 scroll 事件追踪的最后已知位置。退出全屏时浏览器会在派发 fullscreenchange 之前
+ * 先把滚动容器清零（真机实测），翻转拍直接读 DOM 只能读到 0——用这里的值给 0 兜底。
+ */
+const lastKnownScroll: PanelScrollMemory = {}
+let shellScrollBound: HTMLElement | null = null
 
 /**
  * 记忆的兜底有效期（ms）：全屏切换窗口内，落位层可能晚于一帧才搬完宿主；
@@ -91,9 +97,26 @@ function armScrollMemoryExpiry(): void {
   }, SCROLL_MEMORY_SETTLE_MS)
 }
 
+/** 记录容器实时滚动位置（用户滚动 / 程序化恢复都会经过这里）。 */
+function trackShellScroll(): void {
+  const captured = capturePanelScroll(shellEl.value)
+  for (const [key, value] of Object.entries(captured.positions)) lastKnownScroll[key] = value
+}
+
+function bindShellScrollTracking(): void {
+  const el = shellEl.value
+  if (el === shellScrollBound) return
+  shellScrollBound?.removeEventListener('scroll', trackShellScroll, true)
+  shellScrollBound = el
+  // scroll 不冒泡，但捕获阶段能看到子容器的滚动。
+  el?.addEventListener('scroll', trackShellScroll, true)
+}
+
+onMounted(bindShellScrollTracking)
+
 /** 全屏切换会搬宿主，浏览器会把滚动容器清零：在 panel.fullscreen 翻转的同一拍先记下。 */
 function captureScrollForFormChange(): void {
-  const captured = capturePanelScroll(shellEl.value)
+  const captured = capturePanelScroll(shellEl.value, { fallbackPositions: lastKnownScroll })
   scrollMemory = Object.keys(captured.positions).length > 0 ? captured : null
 }
 
@@ -109,6 +132,8 @@ function restoreScrollOnce(): void {
   runAfterPanelScrollFrame(() => {
     if (scrollMemory !== snapshot) return // 期间又切换/换视频：本拍作废
     restorePanelScroll(shellEl.value, snapshot)
+    // 写回后同步追踪值，避免下一次翻转把旧值当“最后已知”。
+    for (const [key, value] of Object.entries(snapshot.positions)) lastKnownScroll[key] = value
   })
   armScrollMemoryExpiry()
 }
@@ -147,6 +172,8 @@ function onPanelHostRelocated(): void {
 window.addEventListener(PANEL_RELOCATED_EVENT, onPanelHostRelocated)
 onBeforeUnmount(() => {
   window.removeEventListener(PANEL_RELOCATED_EVENT, onPanelHostRelocated)
+  shellScrollBound?.removeEventListener('scroll', trackShellScroll, true)
+  shellScrollBound = null
   clearScrollMemory()
 })
 
