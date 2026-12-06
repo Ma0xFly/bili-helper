@@ -296,6 +296,33 @@
   box-shadow: 0 2px 6px var(--bh-shadow-accent-tab);
 }
 
+/* 亮点标题行右侧「定位当前段」：只在有当前播放段时出现；滚面板不 seek 视频。 */
+.bh-hl-locate {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--bh-primary);
+  background: var(--bh-purple-soft);
+  border: 1px solid var(--bh-glass-border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.bh-root[data-dark] .bh-hl-locate {
+  border-color: var(--bh-glass-border-faint);
+}
+
+.bh-hl-locate:hover {
+  border-color: var(--bh-primary-bright);
+  box-shadow: 0 2px 8px var(--bh-shadow-purple);
+}
+
 /* ---------- 亮点：分组卡（组头可折叠，组内条目是带时间码的一句话） ---------- */
 .bh-hl-list {
   display: flex;
@@ -952,6 +979,7 @@
 .bh-hl-time:focus-visible,
 .bh-hl-toggle:focus-visible,
 .bh-hl-brand:focus-visible,
+.bh-hl-locate:focus-visible,
 .bh-point-time:focus-visible,
 .bh-summary-toggle:focus-visible,
 .bh-btn-send:focus-visible,

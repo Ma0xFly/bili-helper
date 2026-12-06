@@ -299,6 +299,7 @@ onBeforeUnmount(() => {
         v-if="messages.length > 0 || answering || streamError"
         ref="listEl"
         class="bh-chat-scroll"
+        data-panel-scroll="chat"
         :aria-busy="answering ? 'true' : undefined"
         @scroll="onScroll"
       >

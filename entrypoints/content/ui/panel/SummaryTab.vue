@@ -23,6 +23,11 @@ import {
   addUserCorpusEntry,
 } from '../../../../modules/ai/rag/user-corpus'
 import { renderMarkdown } from './render-markdown'
+import {
+  findPanelScrollContainer,
+  nearestScrollTop,
+  PANEL_LOCATE_PADDING_PX,
+} from '../../../../modules/content/panel-scroll'
 
 const result = ref<SummarizeResult | null>(null)
 const error = ref<AiErrorInfo | null>(null)
@@ -133,6 +138,8 @@ const cleanedSummaryLead = computed(() =>
 
 // ---------- 亮点：分组默认全展开，箭头只折叠组内要点 ----------
 const collapsedGroups = ref<Set<number>>(new Set())
+/** 组件根：定位按钮据此找当前段卡片（.bh-hl 与 segments 同序）。 */
+const rootEl = ref<HTMLElement | null>(null)
 
 function toggleGroup(index: number): void {
   const next = new Set(collapsedGroups.value)
@@ -157,6 +164,49 @@ function seekPoint(seconds: number): void {
 
 function isCurrent(segment: PanelSegment): boolean {
   return ui.currentTime >= segment.start && ui.currentTime < segment.end
+}
+
+/** 当前播放段下标；-1 = 没有（播放位置在所有分段之外）。 */
+const currentIndex = computed(() => segments.value.findIndex((segment) => isCurrent(segment)))
+
+/** 定位按钮只在“有亮点 + 有当前段”时出现：否则是个点了没反应的死控件。 */
+const canLocate = computed(() => segments.value.length > 0 && currentIndex.value >= 0)
+
+/**
+ * 定位当前段：只滚面板、不 seek 视频（不打断播放）。
+ * 目标卡与滚动容器（面板主体）都从 DOM 现取，内嵌/全屏侧栏同一套逻辑；
+ * 已完整可见时 nearestScrollTop 返回原值 → 直接不动，避免无意义跳动。
+ */
+function locateCurrent(): void {
+  const index = currentIndex.value
+  const root = rootEl.value
+  if (index < 0 || root === null) return
+  const target = root.querySelectorAll<HTMLElement>('.bh-hl')[index]
+  if (target === undefined) return
+  const container = findPanelScrollContainer(target)
+  if (container === null) return
+
+  const containerRect = container.getBoundingClientRect()
+  const targetRect = target.getBoundingClientRect()
+  const next = nearestScrollTop({
+    currentTop: container.scrollTop,
+    viewportHeight: container.clientHeight,
+    // 卡片内容坐标 = 相对容器可见区的 top + 当前已滚距离。
+    targetTop: targetRect.top - containerRect.top + container.scrollTop,
+    targetHeight: targetRect.height,
+    padding: PANEL_LOCATE_PADDING_PX,
+    maxScroll: container.scrollHeight - container.clientHeight,
+  })
+  if (next === container.scrollTop) return
+
+  const reduceMotion =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (reduceMotion || typeof container.scrollTo !== 'function') {
+    container.scrollTop = next
+    return
+  }
+  container.scrollTo({ top: next, behavior: 'smooth' })
 }
 
 function seekSegment(segment: PanelSegment): void {
@@ -332,7 +382,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="bh-summary-tab">
+  <div ref="rootEl" class="bh-summary-tab">
     <!-- 生成中：gen-pill（呼吸光球 + 停止生成）+ 骨架流光 -->
     <div v-if="generating" class="bh-gen-pill">
       <span class="bh-gen-status">
@@ -393,6 +443,15 @@ onBeforeUnmount(() => {
       <template v-if="segments.length > 0">
         <h3 class="bh-sum-h">
           <span>亮点</span>
+          <button
+            v-if="canLocate"
+            type="button"
+            class="bh-hl-locate"
+            aria-label="定位到当前播放段"
+            @click="locateCurrent"
+          >
+            定位当前段
+          </button>
         </h3>
         <div class="bh-hl-list">
           <section

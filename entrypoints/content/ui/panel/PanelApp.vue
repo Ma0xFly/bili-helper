@@ -13,6 +13,13 @@ import SummaryTab from './SummaryTab.vue'
 import ChatTab from './ChatTab.vue'
 import { panel, panelActivity, panelActions } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
+import {
+  capturePanelScroll,
+  resetPanelScroll,
+  restorePanelScroll,
+  runAfterPanelScrollFrame,
+} from '../../../../modules/content/panel-scroll'
+import type { PanelScrollMemory } from '../../../../modules/content/panel-scroll'
 import { browser } from '../../../../modules/shared/browser'
 import './panel.css'
 
@@ -47,6 +54,52 @@ const showOrb = computed(() => panel.fullscreen && !panel.sidebarOpen)
 
 const activeTab = ref<PanelTab>('summary')
 
+/** 面板壳根：滚动记忆按标记属性收集 .bh-panel-body / .bh-chat-scroll。 */
+const shellEl = ref<HTMLElement | null>(null)
+/** 全屏翻转时捕获、过渡后写回的滚动位置；null = 没有待恢复内容。 */
+let scrollMemory: PanelScrollMemory | null = null
+
+/** 全屏切换会搬宿主，浏览器会把滚动容器清零：在 panel.fullscreen 翻转的同一拍先记下。 */
+function captureScrollForFormChange(): void {
+  const captured = capturePanelScroll(shellEl.value)
+  scrollMemory = Object.keys(captured).length > 0 ? captured : null
+}
+
+/**
+ * 过渡一帧后写回捕获值。
+ * 全屏且侧栏收起时面板是 display:none——真实浏览器里没有布局盒，写 scrollTop 不生效，
+ * 所以先留着，等 sidebarOpen 变 true（面板现身）再恢复；否则这次恢复会静默丢位置。
+ */
+function restoreScrollAfterFormChange(): void {
+  if (scrollMemory === null) return
+  if (panel.fullscreen && !panel.sidebarOpen) return
+  const memory = scrollMemory
+  runAfterPanelScrollFrame(() => {
+    if (scrollMemory !== memory) return // 期间又切换/换视频：本拍作废
+    restorePanelScroll(shellEl.value, memory)
+    scrollMemory = null
+  })
+}
+
+// flush:'sync' 必须早于落位层搬 DOM（全屏事件里紧接着 placement.tick()），否则抓到的是已被清零的值。
+watch(
+  () => panel.fullscreen,
+  () => {
+    // 已有未恢复的记忆（上次进全屏后侧栏没展开就退出）：不要用隐藏面板的 0 覆盖它。
+    if (scrollMemory === null) captureScrollForFormChange()
+    restoreScrollAfterFormChange()
+  },
+  { flush: 'sync' },
+)
+
+// 进全屏时面板先收起为悬浮球：滚动位置等到展开侧栏、面板重新可见时再恢复。
+watch(
+  () => panel.sidebarOpen,
+  (open) => {
+    if (open) restoreScrollAfterFormChange()
+  },
+)
+
 /** SPA 换视频键：bvid 变化 → 子 tab 重建（清空 tab 状态回空态）+ 面板头活动信号复位。 */
 const sessionKey = computed(() => panel.session?.bvid ?? 'none')
 
@@ -54,6 +107,9 @@ watch(sessionKey, () => {
   // 换视频：面板头副标题活动信号复位（子 tab 组件按 key 重建自行清空自身状态）。
   panelActivity.summaryStatus = 'idle'
   panelActivity.chatAnswering = false
+  // 上一支视频的阅读位置不带到下一支：清记忆 + 面板主体回顶（聊天列表随子 tab 重建自然归零）。
+  scrollMemory = null
+  resetPanelScroll(shellEl.value)
 })
 
 const subtitle = computed(() => {
@@ -98,6 +154,7 @@ function onTabKeydown(event: KeyboardEvent): void {
   <!-- 内嵌：文档流内联（右栏）；侧栏：落位层 fixed 挂在窗口右侧（全屏挂进 fullscreenElement）。
        .bh-root 承载 --bh-* token 与字体，data-dark 随 B 站夜间模式。 -->
   <div
+    ref="shellEl"
     class="bh-root"
     :data-dark="ui.dark ? '' : undefined"
     :data-layout="panel.fullscreen ? 'sidebar' : 'inline'"
@@ -148,7 +205,7 @@ function onTabKeydown(event: KeyboardEvent): void {
             </button>
           </div>
         </header>
-        <div class="bh-panel-body">
+        <div class="bh-panel-body" data-panel-scroll="body">
           <!-- 采集硬失败（视频元数据取不到）：错误态 + 重试按钮（单源失败已拼部分上下文不算失败） -->
           <div v-if="panel.collectError && !panel.session" class="bh-feedback error" role="alert">
             <div class="bh-feedback-body">

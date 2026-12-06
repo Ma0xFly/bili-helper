@@ -18,6 +18,7 @@ import type { AiContext, ChatHandlers, ChatInput, SummarizeInput, SummarizeResul
 import { isNearBottom, SCROLL_STICK_TOLERANCE_PX } from '../../../../modules/ai/panel-logic'
 import { SUMMARY_CONTEXT_HEADING } from '../../../../modules/ai/prompts'
 import { readSummaryCache, writeSummaryCache } from '../../../../modules/content/summary-cache'
+import { PANEL_SCROLL_ATTR } from '../../../../modules/content/panel-scroll'
 
 // 每个用例后自动卸载 wrapper：组件实例跨用例残留会让上一用例的实例继续响应 store
 // 变化（v-show/生成态等断言互相污染）。
@@ -211,6 +212,113 @@ it('SPA 换视频：session.bvid 变化 → 子 tab 键控重建回空态', asyn
 
     await wrapper.find('.bh-feedback .bh-link').trigger('click')
     expect(panelActions.retryCollection).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('PanelApp（全屏往返滚动记忆）', () => {
+  let frames: FrameRequestCallback[]
+
+  beforeEach(() => {
+    frames = []
+    // 用可控的 rAF 队列：断言“一帧后恢复”，也模拟浏览器在搬宿主期间把 scrollTop 清零。
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.push(callback)
+      return frames.length
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function runFrame(): void {
+    for (const callback of frames.splice(0)) callback(0)
+  }
+
+  function bodyOf(wrapper: VueWrapper): HTMLElement {
+    return wrapper.find('.bh-panel-body').element as HTMLElement
+  }
+
+  it('进入全屏：先捕获、一帧后恢复（搬宿主把 scrollTop 清零也不丢）', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true // 全屏侧栏展开 = 面板可见、真实可滚
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 300
+
+    panel.fullscreen = true
+    await nextTick()
+    body.scrollTop = 0 // 模拟浏览器在改布局/搬宿主时清零
+
+    runFrame()
+    expect(body.scrollTop).toBe(300)
+  })
+
+  it('退出全屏：同样一帧后恢复，内嵌面板接着刚才的位置读', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true
+    panel.fullscreen = true
+    const wrapper = mount(PanelApp)
+    await nextTick()
+    const body = bodyOf(wrapper)
+    body.scrollTop = 220
+
+    panel.fullscreen = false
+    await nextTick()
+    body.scrollTop = 0
+
+    runFrame()
+    expect(body.scrollTop).toBe(220)
+  })
+
+  it('进全屏时侧栏收起（面板隐藏）：先记下，展开侧栏后再恢复', async () => {
+    panel.session = makeSession()
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 260
+
+    panel.fullscreen = true // sidebarOpen=false：面板先变悬浮球
+    await nextTick()
+    body.scrollTop = 0
+    runFrame() // 隐藏时不该安排恢复（真实浏览器无布局盒，写了也无效）
+    expect(body.scrollTop).toBe(0)
+
+    panel.sidebarOpen = true
+    await nextTick()
+    runFrame()
+    expect(body.scrollTop).toBe(260)
+  })
+
+  it('换视频（bvid 变化）：滚动记忆清空、面板回顶', async () => {
+    panel.session = makeSession('BV1old')
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 300
+
+    panel.session = makeSession('BV1new')
+    await nextTick()
+
+    expect(body.scrollTop).toBe(0)
+  })
+
+  it('提问消息列表：全屏往返同样保留它自己的滚动位置', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true
+    panelActions.chat = vi.fn(() => new Promise<void>(() => {}))
+    const wrapper = mount(PanelApp)
+    await wrapper.findAll('.bh-tab')[1]!.trigger('click')
+    await wrapper.find('.bh-chip').trigger('click')
+    await nextTick()
+
+    const chat = wrapper.find('.bh-chat-scroll').element as HTMLElement
+    chat.scrollTop = 80
+
+    panel.fullscreen = true
+    await nextTick()
+    chat.scrollTop = 0
+
+    runFrame()
+    expect(chat.scrollTop).toBe(80)
   })
 })
 
@@ -566,6 +674,117 @@ describe('SummaryTab（总结交互）', () => {
     await flushPromises()
 
     expect(wrapper.find('.bh-feedback.error').text()).toContain('已自动回退到浏览器直连')
+  })
+})
+
+describe('SummaryTab（定位当前段）', () => {
+  /** 真机里滚动容器是 .bh-panel-body（面板壳），组件测试把它垫在 SummaryTab 外层。 */
+  const hosts: HTMLElement[] = []
+
+  function mountInScrollHost(): { wrapper: VueWrapper; host: HTMLElement } {
+    const host = document.createElement('div')
+    host.setAttribute(PANEL_SCROLL_ATTR, 'body')
+    document.body.appendChild(host)
+    hosts.push(host)
+    return { wrapper: mount(SummaryTab, { attachTo: host }), host }
+  }
+
+  afterEach(() => {
+    for (const host of hosts.splice(0)) host.remove()
+  })
+
+  /** 模拟 jsdom 没有布局的几何：容器在视口原位，卡片给出内容坐标。 */
+  function stubGeometry(
+    host: HTMLElement,
+    target: Element,
+    options: { targetTop: number; targetHeight: number; viewport?: number; scrollHeight?: number },
+  ): void {
+    host.getBoundingClientRect = () => ({ top: 0 } as unknown as DOMRect)
+    Object.defineProperty(host, 'clientHeight', {
+      configurable: true,
+      value: options.viewport ?? 300,
+    })
+    Object.defineProperty(host, 'scrollHeight', {
+      configurable: true,
+      value: options.scrollHeight ?? 1200,
+    })
+    target.getBoundingClientRect = () =>
+      ({ top: options.targetTop, height: options.targetHeight } as unknown as DOMRect)
+  }
+
+  async function mountWithSegments(): Promise<{
+    wrapper: VueWrapper
+    host: HTMLElement
+  }> {
+    panel.session = makeSession()
+    panelActions.summarize = vi.fn(async () => ({
+      summary: 's',
+      segments: [
+        { start: 0, end: 20, label: '第一段' },
+        { start: 20, end: 40, label: '第二段' },
+        { start: 40, end: 100, label: '第三段' },
+      ],
+    }))
+    const { wrapper, host } = mountInScrollHost()
+    await wrapper.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+    return { wrapper, host }
+  }
+
+  it('无分段 / 无当前播放段：不渲染定位按钮（不提供死控件）', async () => {
+    panel.session = makeSession()
+    panelActions.summarize = vi.fn(async () => ({ summary: 's', segments: [] }))
+    const empty = mount(SummaryTab)
+    await empty.find('.bh-btn-primary').trigger('click')
+    await flushPromises()
+    expect(empty.find('.bh-hl-locate').exists()).toBe(false)
+
+    const { wrapper } = await mountWithSegments()
+    ui.currentTime = 1000 // 播放位置在所有分段之后：没有“当前段”
+    await nextTick()
+    expect(wrapper.find('.bh-hl-locate').exists()).toBe(false)
+    void empty
+  })
+
+  it('当前段存在：亮点标题行出现可访问的定位按钮', async () => {
+    const { wrapper } = await mountWithSegments()
+    ui.currentTime = 30 // 第二段
+    await nextTick()
+
+    const button = wrapper.find('.bh-sum-h .bh-hl-locate')
+    expect(button.exists()).toBe(true)
+    expect(button.attributes('aria-label')).toBe('定位到当前播放段')
+    expect(button.element.tagName).toBe('BUTTON')
+  })
+
+  it('点击：把面板滚到“当前段完整可见”的最小位置（不 seek 视频）', async () => {
+    const { wrapper, host } = await mountWithSegments()
+    ui.currentTime = 50 // 第三段
+    await nextTick()
+    const groups = wrapper.findAll('.bh-hl')
+    expect(groups).toHaveLength(3)
+    // 容器视口 300、无内边距缝隙：目标 [500,560] 只在视口下方 → 560-300+12 = 272。
+    stubGeometry(host, groups[2]!.element, { targetTop: 500, targetHeight: 60 })
+    host.scrollTop = 0
+
+    await wrapper.find('.bh-hl-locate').trigger('click')
+
+    expect(host.scrollTop).toBe(272)
+    expect(panelActions.seek).not.toHaveBeenCalled()
+  })
+
+  it('点击：当前段已完整可见时不动 scrollTop（不制造跳动）', async () => {
+    const { wrapper, host } = await mountWithSegments()
+    ui.currentTime = 50
+    await nextTick()
+    const groups = wrapper.findAll('.bh-hl')
+    stubGeometry(host, groups[2]!.element, { targetTop: 100, targetHeight: 60 })
+    host.scrollTop = 100 // 目标内容坐标 [200,260] 完整落在视口 [100,400] 内
+
+    await wrapper.find('.bh-hl-locate').trigger('click')
+
+    expect(host.scrollTop).toBe(100)
+    expect(panelActions.seek).not.toHaveBeenCalled()
   })
 })
 
