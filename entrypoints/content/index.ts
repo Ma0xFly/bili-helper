@@ -41,6 +41,7 @@ import {
   isWatchlaterSurfaceHref,
   PanelPlacementController,
 } from '../../modules/content/panel-placement'
+import { PANEL_RELOCATED_EVENT } from '../../modules/content/panel-scroll'
 import { panelSidebarWidth, resolvePanelForm } from '../../modules/content/panel-layout'
 import { panel, panelActions, panelBackoffMs, panelVisibleNow } from '../../modules/content/panel-state'
 import {
@@ -526,6 +527,10 @@ export default defineContentScript({
       // 已知稍后看面判定（dock 触发面）：panel-placement 导出的纯函数（可单测）。
       isWatchlaterSurface: () => isWatchlaterSurfaceHref(window.location.href),
       getHost: () => (panelMount && panelContainer ? panelMount.shadowHost : null),
+      // 落位层搬动宿主会清零内部滚动容器：通知面板壳（全屏切换窗口内它持有待恢复的滚动位置）。
+      onHostRelocated: () => {
+        window.dispatchEvent(new Event(PANEL_RELOCATED_EVENT))
+      },
       mountPanelApp: () => {
         if (panelContainer) createApp(PanelApp).mount(panelContainer)
       },

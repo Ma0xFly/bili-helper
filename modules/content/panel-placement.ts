@@ -118,6 +118,8 @@ export interface PanelPlacementDeps {
   isWatchlaterSurface: () => boolean
   /** WXT shadow 宿主（落位前隐藏，落位后移入 wrapper）；null = 面板 UI 未装配。 */
   getHost: () => HTMLElement | null
+  /** 宿主被搬进新 wrapper 之后通知（搬动会清零内部滚动容器；面板壳据此再写回一次滚动位置）。 */
+  onHostRelocated?: () => void
   /** 面板应用挂载（先落位后挂应用的「挂」半步；控制器保证首次落位成功才调用一次）。 */
   mountPanelApp: () => void
 }
@@ -182,6 +184,11 @@ export class PanelPlacementController {
       sidebarConnected: this.sidebarWrapper?.isConnected ?? false,
       dockClockAt: this.dockClockAt,
     }
+  }
+
+  /** 宿主搬动完成通知：面板壳只在全屏切换窗口内消费，平时无监听者时为空操作。 */
+  private notifyHostRelocated(): void {
+    this.deps.onHostRelocated?.()
   }
 
   /** 周期拍：模式判定 → 内联落位（video/list）或休眠 → 浮动 dock 兜底。 */
@@ -421,6 +428,7 @@ export class PanelPlacementController {
       this.parkedSidebarWrapper.remove()
       this.parkedSidebarWrapper = null
     }
+    this.notifyHostRelocated()
   }
 
   /** 落位节点被 B 站整体重建、宿主断连时的兜底：钉回最后一次内联矩形，内容/滚动不丢。 */
@@ -445,6 +453,7 @@ export class PanelPlacementController {
     wrapper.appendChild(host)
     host.style.display = ''
     this.parkedSidebarWrapper = wrapper
+    this.notifyHostRelocated()
   }
 
   private detachPanel(): void {
@@ -518,7 +527,8 @@ export class PanelPlacementController {
     wrapper.style.width = `${this.deps.getSidebarWidth()}px`
     wrapper.style.display = this.deps.panelShown() ? '' : 'none'
     if (wrapper.parentElement !== target) target.appendChild(wrapper)
-    if (host.parentElement !== wrapper) wrapper.appendChild(host)
+    const hostMoved = host.parentElement !== wrapper
+    if (hostMoved) wrapper.appendChild(host)
     host.style.display = ''
     // 注意：WXT shadow root 的 `:host{all:initial !important}` 会把 host 压回 inline/auto，
     // 给 host 设 inline 宽高不生效（真机实测）——侧栏高度由 `.bh-root` 的 100vh 负责。
@@ -526,6 +536,7 @@ export class PanelPlacementController {
       this.appMounted = true
       this.deps.mountPanelApp()
     }
+    if (hostMoved) this.notifyHostRelocated()
   }
 
   /**

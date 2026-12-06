@@ -19,6 +19,12 @@ export const PANEL_SCROLL_ATTR = 'data-panel-scroll'
 export const PANEL_SCROLL_KEY_BODY = 'body'
 export const PANEL_SCROLL_KEY_CHAT = 'chat'
 
+/**
+ * 落位层把面板宿主搬进新 wrapper 后的 window 事件：搬动会清零滚动容器，面板壳收到后再恢复一次。
+ * 由 `entrypoints/content/index.ts` 接线到 panel-placement 的 `onHostRelocated`。
+ */
+export const PANEL_RELOCATED_EVENT = 'bh:panel-relocated'
+
 /** 定位当前段时目标卡与视口上下沿留出的呼吸距离（px）。 */
 export const PANEL_LOCATE_PADDING_PX = 12
 

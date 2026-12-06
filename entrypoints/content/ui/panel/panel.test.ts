@@ -18,7 +18,7 @@ import type { AiContext, ChatHandlers, ChatInput, SummarizeInput, SummarizeResul
 import { isNearBottom, SCROLL_STICK_TOLERANCE_PX } from '../../../../modules/ai/panel-logic'
 import { SUMMARY_CONTEXT_HEADING } from '../../../../modules/ai/prompts'
 import { readSummaryCache, writeSummaryCache } from '../../../../modules/content/summary-cache'
-import { PANEL_SCROLL_ATTR } from '../../../../modules/content/panel-scroll'
+import { PANEL_RELOCATED_EVENT, PANEL_SCROLL_ATTR } from '../../../../modules/content/panel-scroll'
 
 // 每个用例后自动卸载 wrapper：组件实例跨用例残留会让上一用例的实例继续响应 store
 // 变化（v-show/生成态等断言互相污染）。
@@ -299,6 +299,47 @@ describe('PanelApp（全屏往返滚动记忆）', () => {
     await nextTick()
 
     expect(body.scrollTop).toBe(0)
+  })
+
+  it('退出全屏后落位层晚于一帧搬宿主：收到落位事件再恢复一次', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true
+    panel.fullscreen = true
+    const wrapper = mount(PanelApp)
+    await nextTick()
+    const body = bodyOf(wrapper)
+    body.scrollTop = 240
+
+    panel.fullscreen = false
+    await nextTick()
+    runFrame() // 翻转拍的一帧恢复
+    expect(body.scrollTop).toBe(240)
+
+    // quiet gate/右栏重建把 insertInlineWrapper 推到一帧之后：搬进新 wrapper 又清零了。
+    body.scrollTop = 0
+    window.dispatchEvent(new Event(PANEL_RELOCATED_EVENT))
+    runFrame()
+    expect(body.scrollTop).toBe(240)
+  })
+
+  it('多轮全屏往返：每次落位搬动清零后都恢复，不会在第二/三次回到顶部', async () => {
+    panel.session = makeSession()
+    panel.sidebarOpen = true
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 300
+
+    for (let round = 0; round < 3; round += 1) {
+      panel.fullscreen = round % 2 === 0 // 进、出、再进
+      await nextTick()
+      body.scrollTop = 0 // 搬宿主 / 改布局把 scrollTop 清零
+      runFrame()
+      // 晚到的第二次搬动（首次同步落位的场景没有，这里每轮都模拟，确保记忆没被提前丢弃）
+      body.scrollTop = 0
+      window.dispatchEvent(new Event(PANEL_RELOCATED_EVENT))
+      runFrame()
+      expect(body.scrollTop).toBe(300)
+    }
   })
 
   it('提问消息列表：全屏往返同样保留它自己的滚动位置', async () => {

@@ -8,13 +8,14 @@
 // SPA 换视频按 session.bvid 键控子 tab 自复位（Vue 重建，状态回空态）。
 // 隐藏走 v-show：不卸载 tab 子树，跨全屏开合/隐藏保留各 tab 已生成内容与生成态。
 // 视觉 token 全部来自 overlay.css 变量（零裸 hex），亮暗随 [data-dark]（沿用现有两套主题）。
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import SummaryTab from './SummaryTab.vue'
 import ChatTab from './ChatTab.vue'
 import { panel, panelActivity, panelActions } from '../../../../modules/content/panel-state'
 import { ui } from '../../../../modules/content/ui-state'
 import {
   capturePanelScroll,
+  PANEL_RELOCATED_EVENT,
   PANEL_SCROLL_KEY_BODY,
   resetPanelScroll,
   restorePanelScroll,
@@ -59,6 +60,36 @@ const activeTab = ref<PanelTab>('summary')
 const shellEl = ref<HTMLElement | null>(null)
 /** 全屏翻转时捕获、过渡后写回的滚动位置；null = 没有待恢复内容。 */
 let scrollMemory: PanelScrollSnapshot | null = null
+let scrollMemoryExpiry: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 记忆的兜底有效期（ms）：全屏切换窗口内，落位层可能晚于一帧才搬完宿主；
+ * 每次收到落位事件会续期。窗口过后丢弃，避免窗口外的无关重排把用户拉回旧位置。
+ */
+const SCROLL_MEMORY_SETTLE_MS = 2_500
+
+/** 全屏且侧栏收起：面板是悬浮球（display:none），真实浏览器里写 scrollTop 不生效。 */
+function panelHiddenNow(): boolean {
+  return panel.fullscreen && !panel.sidebarOpen
+}
+
+function clearScrollMemory(): void {
+  scrollMemory = null
+  if (scrollMemoryExpiry !== null) {
+    clearTimeout(scrollMemoryExpiry)
+    scrollMemoryExpiry = null
+  }
+}
+
+/** 可见时才起兜底过期；隐藏时保留记忆，等展开侧栏再恢复。 */
+function armScrollMemoryExpiry(): void {
+  if (scrollMemory === null || panelHiddenNow()) return
+  if (scrollMemoryExpiry !== null) clearTimeout(scrollMemoryExpiry)
+  scrollMemoryExpiry = setTimeout(() => {
+    scrollMemoryExpiry = null
+    scrollMemory = null
+  }, SCROLL_MEMORY_SETTLE_MS)
+}
 
 /** 全屏切换会搬宿主，浏览器会把滚动容器清零：在 panel.fullscreen 翻转的同一拍先记下。 */
 function captureScrollForFormChange(): void {
@@ -67,28 +98,29 @@ function captureScrollForFormChange(): void {
 }
 
 /**
- * 过渡一帧后写回捕获值。
- * 全屏且侧栏收起时面板是 display:none——真实浏览器里没有布局盒，写 scrollTop 不生效，
- * 所以先留着，等 sidebarOpen 变 true（面板现身）再恢复；否则这次恢复会静默丢位置。
+ * 写回捕获值（一帧后）。
+ * 隐藏时（全屏悬浮球态）先留着，等 sidebarOpen 变 true、面板现身再恢复；
+ * 恢复后**不清空**记忆——落位层稍后若再搬一次宿主（quiet gate/锚点重建把
+ * insertInlineWrapper 推后），`bh:panel-relocated` 会再恢复一次；由兜底有效期收尾。
  */
-function restoreScrollAfterFormChange(): void {
-  if (scrollMemory === null) return
-  if (panel.fullscreen && !panel.sidebarOpen) return
-  const memory = scrollMemory
+function restoreScrollOnce(): void {
+  if (scrollMemory === null || panelHiddenNow()) return
+  const snapshot = scrollMemory
   runAfterPanelScrollFrame(() => {
-    if (scrollMemory !== memory) return // 期间又切换/换视频：本拍作废
-    restorePanelScroll(shellEl.value, memory)
-    scrollMemory = null
+    if (scrollMemory !== snapshot) return // 期间又切换/换视频：本拍作废
+    restorePanelScroll(shellEl.value, snapshot)
   })
+  armScrollMemoryExpiry()
 }
 
 // flush:'sync' 必须早于落位层搬 DOM（全屏事件里紧接着 placement.tick()），否则抓到的是已被清零的值。
 watch(
   () => panel.fullscreen,
-  () => {
-    // 已有未恢复的记忆（上次进全屏后侧栏没展开就退出）：不要用隐藏面板的 0 覆盖它。
-    if (scrollMemory === null) captureScrollForFormChange()
-    restoreScrollAfterFormChange()
+  (value, oldValue) => {
+    // 进全屏时侧栏就收着（面板隐藏）→ 退出时不要用隐藏态的 0 覆盖进屏前记下的位置。
+    const wasHidden = oldValue === true && !panel.sidebarOpen
+    if (!(wasHidden && scrollMemory !== null)) captureScrollForFormChange()
+    restoreScrollOnce()
   },
   { flush: 'sync' },
 )
@@ -98,9 +130,25 @@ watch(
 watch(
   () => panel.sidebarOpen,
   (open) => {
-    if (open) restoreScrollAfterFormChange()
+    if (open) restoreScrollOnce()
   },
 )
+
+/**
+ * 落位层搬动宿主（insertInlineWrapper / placeSidebar / rescueDetachedHost）后的事件：
+ * 搬动会把滚动容器清零。首次落位通常同步发生在翻转拍，一帧恢复即可；但右栏重建/quiet gate
+ * 会把搬动推到一帧之后，若只在翻转拍恢复一次，位置就会被这次搬动清零——多轮全屏往返失效。
+ */
+function onPanelHostRelocated(): void {
+  if (scrollMemory === null || panelHiddenNow()) return
+  restoreScrollOnce()
+}
+
+window.addEventListener(PANEL_RELOCATED_EVENT, onPanelHostRelocated)
+onBeforeUnmount(() => {
+  window.removeEventListener(PANEL_RELOCATED_EVENT, onPanelHostRelocated)
+  clearScrollMemory()
+})
 
 /** SPA 换视频键：bvid 变化 → 子 tab 重建（清空 tab 状态回空态）+ 面板头活动信号复位。 */
 const sessionKey = computed(() => panel.session?.bvid ?? 'none')
@@ -110,7 +158,7 @@ watch(sessionKey, () => {
   panelActivity.summaryStatus = 'idle'
   panelActivity.chatAnswering = false
   // 上一支视频的阅读位置不带到下一支：清记忆 + 面板主体回顶（聊天列表随子 tab 重建自然归零）。
-  scrollMemory = null
+  clearScrollMemory()
   resetPanelScroll(shellEl.value)
 })
 
