@@ -289,6 +289,28 @@ describe('PanelApp（全屏往返滚动记忆）', () => {
     expect(body.scrollTop).toBe(260)
   })
 
+  it('全屏中收起侧栏后直接退出：仍恢复进全屏前记下的位置', async () => {
+    panel.session = makeSession()
+    const wrapper = mount(PanelApp)
+    const body = bodyOf(wrapper)
+    body.scrollTop = 400
+
+    panel.fullscreen = true // 进全屏时侧栏收起：先记下，隐藏期间不恢复
+    await nextTick()
+    panel.sidebarOpen = true // 展开侧栏：恢复进屏前的位置
+    await nextTick()
+    runFrame()
+    expect(body.scrollTop).toBe(400)
+
+    panel.sidebarOpen = false // 收起侧栏：面板回到悬浮球（无布局盒）
+    await nextTick()
+    body.scrollTop = 0
+    panel.fullscreen = false // 不等展开，直接退出全屏
+    await nextTick()
+    runFrame()
+    expect(body.scrollTop).toBe(400)
+  })
+
   it('换视频（bvid 变化）：滚动记忆清空、面板回顶', async () => {
     panel.session = makeSession('BV1old')
     const wrapper = mount(PanelApp)
