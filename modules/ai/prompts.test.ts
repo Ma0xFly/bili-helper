@@ -49,7 +49,8 @@ describe('总结提示词', () => {
     expect(system).toContain('"summary"')
     expect(system).toContain('"segments"')
     expect(system).toContain('"points"')
-    expect(system).toContain('广告')
+    expect(system).toContain('「广告：」前缀')
+    expect(system).toContain('非推广分段不要以「广告」开头')
   })
 
   it('user 携带视频标题、字幕文本与时间码', () => {

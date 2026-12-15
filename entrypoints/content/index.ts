@@ -386,10 +386,14 @@ export default defineContentScript({
       log: (message) => console.info(message),
     })
 
-    // 总结生成成功（SummaryTab 镜像 ui.summarySegments）→ 缓存时间线 + 重上章节条。
+    // 总结生成成功（SummaryTab 镜像 ui.summarySegments）→ 缓存时间线 + 重上章节条；
+    // 同时喂去广告控制器作为进度条广告标记的补充来源（ADR-0033）。
     watch(
       () => ui.summarySegments,
-      (segments) => chapterSync.onSummaryChanged(segments),
+      (segments) => {
+        chapterSync.onSummaryChanged(segments)
+        controller.setSummarySegments(segments)
+      },
     )
 
     // ---------- 消息接线 ----------

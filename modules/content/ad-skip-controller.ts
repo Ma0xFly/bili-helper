@@ -5,7 +5,7 @@
 // DOM 定位、计时器、存储读写全部经 deps 注入；本模块除了响应式 ui 状态外不触宿主页面。
 
 import type { AiSettings } from '../settings'
-import type { AiCapabilities, AdSegment, DetectAdsInput, DetectAdsResult } from '../ai/port'
+import type { AiCapabilities, AdSegment, DetectAdsInput, DetectAdsResult, SummarySegment } from '../ai/port'
 import type { Comment, Danmaku, Subtitle, VideoMeta } from '../video/types'
 import type { DetectHooks } from '../ai/rag/detect'
 import { detectCacheFingerprint, readDetectCache, writeDetectCache } from '../ai/rag/result-cache'
@@ -14,6 +14,7 @@ import { extractBvidFromUrl } from '../video/collectors'
 import {
   applyAdFeedback,
   mergeAdIntervals,
+  MIN_AD_PIECE_SECONDS,
   type AdFeedback,
   type AdFeedbackInterval,
 } from './ad-feedback'
@@ -34,6 +35,10 @@ import {
   sortedAds,
 } from './logic'
 import type { MarksPlayerAdapter, TimerApi } from './marks-box'
+import {
+  mergeSummaryAdsWithPrimary,
+  summarySegmentsToAds,
+} from './summary-ads'
 import { ui } from './ui-state'
 
 // 计时器/播放器定位面类型与标记几何跟踪器同源（见 marks-box.ts）；此处 re-export 供既有引用。
@@ -95,6 +100,12 @@ export class AdSkipController {
   private player: HTMLVideoElement | null = null
   private videoMeta: VideoMeta | null = null
   private ads: AdSegment[] = []
+  /** 检测原始结果（未叠反馈/总结），markNotAd/markMissedAd 重建时始终从它出发。 */
+  private rawAds: AdSegment[] = []
+  /** 当前视频的误判反馈（内存镜像；持久化异步另走 storage）。 */
+  private feedback: Pick<AdFeedback, 'notAds' | 'missedAds'> = { notAds: [], missedAds: [] }
+  /** 当前视频总结分段（ui.summarySegments watcher 镜像，补充广告标记来源）。 */
+  private summarySegments: SummarySegment[] = []
   /** ads 中达到自动跳过门槛的子集：横幅/倒计时/跳过只看这里，标记看全量 ads。 */
   private skipAds: AdSegment[] = []
   private bannerAd: AdSegment | null = null
@@ -210,6 +221,15 @@ export class AdSkipController {
 
   getState(): AdSkipPageState {
     return { available: true, pageEnabled: this.pageEnabled, masterEnabled: this.masterEnabled }
+  }
+
+  /** 总结分段镜像入口（ui.summarySegments watcher）：关闭态只记当前值，重开时按它恢复。 */
+  setSummarySegments(segments: SummarySegment[]): void {
+    this.summarySegments = [...segments]
+    // 关闭态不写回 ui.ads/ui.marks；重新开启时 applyPageVisibility 会按当前 summary 重建。
+    if (!this.masterEnabled || !this.pageEnabled) return
+    this.rebuildEffectiveAds()
+    if (this.player !== null || this.videoMeta !== null) this.requestRemesh()
   }
 
   /** SPA 导航检查：bvid 变了就整机复位重跑（index 以周期性检查 + URL 变化的 DOM 观测调用）。 */
@@ -376,13 +396,17 @@ export class AdSkipController {
       } catch {
         feedback = null // 反馈读失败不拦检测主链路
       }
-      const effectiveAds = applyAdFeedback(result.ads, feedback)
+      this.rawAds = result.ads
+      this.feedback = {
+        notAds: feedback?.notAds ?? [],
+        missedAds: feedback?.missedAds ?? [],
+      }
+      this.rebuildEffectiveAds()
       if (feedback !== null) {
         console.info(
-          `[bili-helper] 误判反馈叠加：误报剔除=${feedback.notAds.length}段 漏报补入=${feedback.missedAds.length}段 → 生效广告段=${effectiveAds.length}（检测原始 ${result.ads.length}）`,
+          `[bili-helper] 误判反馈叠加：误报剔除=${feedback.notAds.length}段 漏报补入=${feedback.missedAds.length}段 → 生效广告段=${this.ads.length}（检测原始 ${result.ads.length}）`,
         )
       }
-      this.applyAds(effectiveAds)
       if (this.ads.length === 0) {
         this.pipelineStarted = true // 无广告 = 链路成功走完，静默既是终点。
         return
@@ -401,6 +425,17 @@ export class AdSkipController {
     this.ads = sortedAds(ads)
     this.skipAds = this.ads.filter((ad) => ad.confidence >= AUTO_SKIP_MIN_CONFIDENCE)
     ui.ads = [...this.ads]
+  }
+
+  /** 生效列表唯一装配点（ADR-0033）：主来源优先，总结补充段只补无重叠部分。 */
+  private rebuildEffectiveAds(): void {
+    const primary = applyAdFeedback(this.rawAds, this.feedback)
+    // applyAdFeedback 在反馈为空时提前返回；这里显式过滤保证 <2s 碎片口径一致。
+    const summaryEffective = applyAdFeedback(summarySegmentsToAds(this.summarySegments), {
+      notAds: this.feedback.notAds,
+      missedAds: [],
+    }).filter((ad) => ad.end - ad.start >= MIN_AD_PIECE_SECONDS)
+    this.applyAds(mergeSummaryAdsWithPrimary(primary, summaryEffective))
   }
 
   // ---------- 播放器接线 / 几何做标 ----------
@@ -624,7 +659,15 @@ export class AdSkipController {
     this.optedOut.delete(key)
     this.skippedOnce.delete(key)
     if (this.bannerAd !== null && segmentKey(this.bannerAd) === key) this.hideBanner()
-    this.applyAds(applyAdFeedback(this.ads, { notAds: [{ start: ad.start, end: ad.end }], missedAds: [] }))
+    const interval: AdFeedbackInterval = { start: ad.start, end: ad.end }
+    this.feedback = {
+      notAds: mergeAdIntervals([...this.feedback.notAds, interval]),
+      // 手动补入的段被点「不是广告」时一并剔除，否则按主来源重建会让它复活。
+      missedAds: this.feedback.missedAds.filter(
+        (missed) => missed.start !== ad.start || missed.end !== ad.end,
+      ),
+    }
+    this.rebuildEffectiveAds()
     this.requestRemesh()
     const bvid = this.activeBvid
     const cid = this.videoMeta?.cid ?? null
@@ -635,10 +678,13 @@ export class AdSkipController {
     try {
       const current = await this.deps.readFeedback(bvid, cid)
       const notAds = mergeAdIntervals([...(current?.notAds ?? []), { start: ad.start, end: ad.end }])
+      const missedAds = (current?.missedAds ?? []).filter(
+        (missed) => missed.start !== ad.start || missed.end !== ad.end,
+      )
       await this.deps.writeFeedback(bvid, {
         cid,
         notAds,
-        missedAds: current?.missedAds ?? [],
+        missedAds,
         updatedAt: Date.now(),
       })
     } catch (error) {
@@ -651,7 +697,11 @@ export class AdSkipController {
   markMissedAd(start: number, end: number): void {
     if (!(end > start + 0.5)) return
     const interval: AdFeedbackInterval = { start, end }
-    this.applyAds(applyAdFeedback(this.ads, { notAds: [], missedAds: [interval] }))
+    this.feedback = {
+      notAds: this.feedback.notAds,
+      missedAds: mergeAdIntervals([...this.feedback.missedAds, interval]),
+    }
+    this.rebuildEffectiveAds()
     this.requestRemesh()
     const bvid = this.activeBvid
     const cid = this.videoMeta?.cid ?? null
@@ -709,6 +759,7 @@ export class AdSkipController {
       ui.ads = []
       ui.chip.visible = false
     } else {
+      this.rebuildEffectiveAds()
       this.requestRemesh()
     }
   }
@@ -721,6 +772,9 @@ export class AdSkipController {
     }
     this.activeBvid = null
     this.ads = []
+    this.rawAds = []
+    this.feedback = { notAds: [], missedAds: [] }
+    this.summarySegments = []
     this.skipAds = []
     ui.marks = []
     ui.ads = []

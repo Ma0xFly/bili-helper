@@ -8,7 +8,9 @@ import type { AdSkipControllerDeps } from '../modules/content/ad-skip-controller
 import { ui } from '../modules/content/ui-state'
 import { DEFAULT_SETTINGS } from '../modules/settings'
 import type { AiSettings } from '../modules/settings'
-import type { AdSegment, DetectAdsResult } from '../modules/ai/port'
+import type { AdSegment, DetectAdsResult, SummarySegment } from '../modules/ai/port'
+import type { AdFeedback } from '../modules/content/ad-feedback'
+import { SUMMARY_AD_CONFIDENCE } from '../modules/content/summary-ads'
 
 const AD: AdSegment = { start: 100, end: 130, product_name: '某降噪耳机', ad_content: '', confidence: 0.9 }
 
@@ -39,6 +41,7 @@ interface Harness {
   container: HTMLElement
   recordSkipped: ReturnType<typeof vi.fn>
   detectAds: ReturnType<typeof vi.fn>
+  writeFeedback: ReturnType<typeof vi.fn>
   controller: AdSkipController
   setHref: (href: string) => void
 }
@@ -46,9 +49,12 @@ interface Harness {
 async function makeHarness(overrides: {
   settings?: Partial<AiSettings>
   ads?: AdSegment[]
+  detectResult?: DetectAdsResult
   bar?: HTMLElement | null
+  duration?: number
   /** 初始观看进度：默认 30s（跨过 15s 观看门槛，检测立即放行）。 */
   watchedSeconds?: number
+  feedback?: AdFeedback | null
 } = {}): Promise<Harness> {
   const video = makeVideo()
   video.currentTime = overrides.watchedSeconds ?? 30
@@ -66,11 +72,16 @@ async function makeHarness(overrides: {
   }
   let href = 'https://www.bilibili.com/video/BV1xx411c7mD/'
   const recordSkipped = vi.fn(async () => 30)
+  let storedFeedback: AdFeedback | null = overrides.feedback ?? null
+  const writeFeedback = vi.fn(async (_bvid: string, feedback: AdFeedback) => {
+    storedFeedback = feedback
+  })
   const detectAds = vi.fn(
-    async (): Promise<DetectAdsResult> => ({
-      ads: overrides.ads ?? [AD],
-      source: 'rag',
-    }),
+    async (): Promise<DetectAdsResult> =>
+      overrides.detectResult ?? {
+        ads: overrides.ads ?? [AD],
+        source: 'rag',
+      },
   )
 
   const deps: AdSkipControllerDeps = {
@@ -94,7 +105,7 @@ async function makeHarness(overrides: {
       bvid: href.includes('BV2xx411c7mE') ? 'BV2xx411c7mE' : 'BV1xx411c7mD',
       cid: 1,
       title: '横评',
-      duration: 600,
+      duration: overrides.duration ?? 600,
     }),
     collectSubtitles: async () => [],
     collectDanmaku: async () => [{ time: 500, text: '恰饭' }],
@@ -102,11 +113,19 @@ async function makeHarness(overrides: {
     createBackend: (_s, _hooks) => ({ detectAds }),
     recordSkipped,
     openOptions: vi.fn(),
-    readFeedback: async () => null,
-    writeFeedback: vi.fn(async () => undefined),
+    readFeedback: async () => storedFeedback,
+    writeFeedback,
   }
   const controller = new AdSkipController(deps)
-  return { video, container, recordSkipped, detectAds, controller, setHref: (next) => (href = next) }
+  return {
+    video,
+    container,
+    recordSkipped,
+    detectAds,
+    writeFeedback,
+    controller,
+    setHref: (next) => (href = next),
+  }
 }
 
 /** 把挂起微任务全部结算（runPipeline 等 async 链不带定时器时足够）。 */
@@ -589,5 +608,343 @@ describe('误判纠错闭环', () => {
     expect(ui.marking.active).toBe(false)
     await flushMicrotasks()
     expect(writeFeedback).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('总结广告段补充来源（ADR-0033）', () => {
+  it('无字幕检测 + 总结广告段：出现于 ui.ads/ui.marks，只标记不弹横幅不自动跳过', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+
+    harness.controller.setSummarySegments([
+      { start: 0, end: 300, label: '普通章节' },
+      { start: 400, end: 430, label: '广告行业分析' },
+      { start: 1300, end: 1500, label: '广告：萌牙家推广', digest: '片尾为口腔护理品牌推广' },
+    ])
+    const expected: AdSegment = {
+      start: 1300,
+      end: 1500,
+      product_name: '萌牙家推广',
+      ad_content: '片尾为口腔护理品牌推广',
+      confidence: SUMMARY_AD_CONFIDENCE,
+    }
+    expect(ui.ads).toEqual([expected])
+    expect(ui.marks).toHaveLength(1)
+    expect(ui.marks[0]).toMatchObject({
+      key: '1300:1500',
+      start: 1300,
+      productName: '萌牙家推广',
+      leftPct: (1300 / 1800) * 100,
+      widthPct: (200 / 1800) * 100,
+    })
+
+    harness.video.currentTime = 1297.5
+    harness.controller.onTimeUpdate()
+    expect(ui.banner.visible).toBe(false)
+    harness.video.currentTime = 1400
+    harness.controller.onTimeUpdate()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(ui.banner.visible).toBe(false)
+    expect(harness.video.currentTime).toBe(1400)
+  })
+
+  it('检测有广告：重叠总结段丢弃、不重叠段保留并按 start 排序；总结段不参与横幅/跳过', async () => {
+    const harness = await makeHarness({ duration: 1800 })
+    await harness.controller.start()
+
+    harness.controller.setSummarySegments([
+      { start: 110, end: 120, label: '广告：重叠段' },
+      { start: 400, end: 430, label: '广告: 后段', digest: '后段摘要' },
+      { start: 50, end: 70, label: '广告：前段' },
+    ])
+    expect(ui.ads).toEqual([
+      { start: 50, end: 70, product_name: '前段', ad_content: '', confidence: SUMMARY_AD_CONFIDENCE },
+      AD,
+      {
+        start: 400,
+        end: 430,
+        product_name: '后段',
+        ad_content: '后段摘要',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+    expect(ui.marks.map((mark) => mark.start)).toEqual([50, 100, 400])
+
+    // 主来源存在时播放器已接上：播放到总结段仍不弹横幅、不自动跳过。
+    harness.video.currentTime = 397.5
+    harness.controller.onTimeUpdate()
+    expect(ui.banner.visible).toBe(false)
+    harness.video.currentTime = 410
+    harness.controller.onTimeUpdate()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(ui.banner.visible).toBe(false)
+    expect(harness.video.currentTime).toBe(410)
+    expect(harness.recordSkipped).not.toHaveBeenCalled()
+  })
+
+  it('总结补充段点「不是广告」：立即消失并持久化，重设/重读 summary 不再出现', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    const segment: SummarySegment = {
+      start: 1300,
+      end: 1500,
+      label: '广告：萌牙家推广',
+      digest: '片尾为口腔护理品牌推广',
+    }
+    harness.controller.setSummarySegments([segment])
+    expect(ui.ads).toHaveLength(1)
+    expect(ui.marks).toHaveLength(1)
+
+    ui.actions.onMarkNotAd('1300:1500')
+    await flushMicrotasks()
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    expect(harness.writeFeedback).toHaveBeenCalledWith(
+      'BV1xx411c7mD',
+      expect.objectContaining({ cid: 1, notAds: [{ start: 1300, end: 1500 }] }),
+    )
+
+    // 重设同一份 summary：已扣 notAds，不再出现。
+    harness.controller.setSummarySegments([segment])
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+
+    // 新控制器重读持久化反馈：同样不出现。
+    const persisted = harness.writeFeedback.mock.calls[0]?.[1] as AdFeedback
+    const reloaded = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+      feedback: persisted,
+    })
+    await reloaded.controller.start()
+    reloaded.controller.setSummarySegments([segment])
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+  })
+
+  it('清空 summary 与换视频：总结补充段消失且不残留到新视频', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    const segment: SummarySegment = { start: 1300, end: 1500, label: '广告：萌牙家推广' }
+    harness.controller.setSummarySegments([segment])
+    expect(ui.ads).toHaveLength(1)
+
+    harness.controller.setSummarySegments([])
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+
+    harness.controller.setSummarySegments([segment])
+    expect(ui.ads).toHaveLength(1)
+    harness.setHref('https://www.bilibili.com/video/BV2xx411c7mE/')
+    harness.controller.checkNavigation()
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    await flushMicrotasks()
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+  })
+
+  it('总开关/页内开关关闭时 summary watcher 不写回；重新开启恢复当前 summary', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    const first: SummarySegment = { start: 1300, end: 1500, label: '广告：萌牙家推广' }
+    harness.controller.setSummarySegments([first])
+    expect(ui.ads).toHaveLength(1)
+
+    harness.controller.syncMasterEnabled(false)
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    harness.controller.setSummarySegments([first])
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    harness.controller.syncMasterEnabled(true)
+    expect(ui.ads).toHaveLength(1)
+    expect(ui.marks).toHaveLength(1)
+
+    expect(harness.controller.handleToggleMessage(false)).toMatchObject({ ok: true })
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    const second: SummarySegment = { start: 1600, end: 1650, label: '广告：新品牌' }
+    harness.controller.setSummarySegments([second])
+    expect(ui.ads).toEqual([])
+    expect(ui.marks).toEqual([])
+    expect(harness.controller.handleToggleMessage(true)).toMatchObject({ ok: true })
+    expect(ui.ads).toEqual([
+      {
+        start: 1600,
+        end: 1650,
+        product_name: '新品牌',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+    expect(ui.marks).toHaveLength(1)
+  })
+
+  it('missedAds 手动补入 confidence 1 且优先于重叠总结段；重建不丢主来源/总结补充', async () => {
+    const harness = await makeHarness({
+      duration: 1800,
+      feedback: {
+        cid: 1,
+        notAds: [],
+        missedAds: [{ start: 500, end: 520 }],
+        updatedAt: 1,
+      },
+    })
+    await harness.controller.start()
+    harness.controller.setSummarySegments([
+      { start: 505, end: 515, label: '广告：重叠总结' },
+      { start: 700, end: 730, label: '广告：另一品牌' },
+    ])
+    expect(ui.ads).toEqual([
+      AD,
+      { start: 500, end: 520, product_name: '手动标记', ad_content: '', confidence: 1 },
+      {
+        start: 700,
+        end: 730,
+        product_name: '另一品牌',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+
+    harness.controller.setSummarySegments([
+      { start: 200, end: 230, label: '广告：将被覆盖' },
+      { start: 700, end: 730, label: '广告：另一品牌' },
+    ])
+    harness.controller.markMissedAd(210, 220)
+    await flushMicrotasks()
+    expect(ui.ads).toEqual([
+      AD,
+      { start: 210, end: 220, product_name: '手动标记', ad_content: '', confidence: 1 },
+      { start: 500, end: 520, product_name: '手动标记', ad_content: '', confidence: 1 },
+      {
+        start: 700,
+        end: 730,
+        product_name: '另一品牌',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+    expect(harness.writeFeedback).toHaveBeenCalledWith(
+      'BV1xx411c7mD',
+      expect.objectContaining({
+        missedAds: [
+          { start: 210, end: 220 },
+          { start: 500, end: 520 },
+        ],
+      }),
+    )
+  })
+
+  it('主来源点「不是广告」：主段剔除后不重叠的总结补充段保留', async () => {
+    const harness = await makeHarness({ duration: 1800 })
+    await harness.controller.start()
+    harness.controller.setSummarySegments([{ start: 400, end: 430, label: '广告：补充' }])
+    expect(ui.ads).toHaveLength(2)
+
+    ui.actions.onMarkNotAd('100:130')
+    await flushMicrotasks()
+    expect(ui.ads).toEqual([
+      {
+        start: 400,
+        end: 430,
+        product_name: '补充',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+    expect(ui.marks.map((mark) => mark.start)).toEqual([400])
+    expect(harness.writeFeedback).toHaveBeenCalledWith(
+      'BV1xx411c7mD',
+      expect.objectContaining({ cid: 1, notAds: [{ start: 100, end: 130 }] }),
+    )
+  })
+
+  it('对手动补入的 missedAds 段点「不是广告」：立即剔除，重读持久化反馈不复活', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    harness.controller.markMissedAd(500, 520)
+    await flushMicrotasks()
+    const summary: SummarySegment = { start: 700, end: 730, label: '广告：补充' }
+    harness.controller.setSummarySegments([summary])
+    expect(ui.ads).toHaveLength(2)
+
+    ui.actions.onMarkNotAd('500:520')
+    await flushMicrotasks()
+    expect(ui.ads).toEqual([
+      {
+        start: 700,
+        end: 730,
+        product_name: '补充',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+    expect(ui.marks.map((mark) => mark.start)).toEqual([700])
+    const persisted = harness.writeFeedback.mock.calls.at(-1)?.[1] as AdFeedback
+    expect(persisted).toMatchObject({ notAds: [{ start: 500, end: 520 }], missedAds: [] })
+
+    const reloaded = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+      feedback: persisted,
+    })
+    await reloaded.controller.start()
+    reloaded.controller.setSummarySegments([summary])
+    expect(ui.ads).toEqual([
+      {
+        start: 700,
+        end: 730,
+        product_name: '补充',
+        ad_content: '',
+        confidence: SUMMARY_AD_CONFIDENCE,
+      },
+    ])
+  })
+
+  it('总结补充段不足 2s 按碎片口径丢弃（有无反馈一致）', async () => {
+    const harness = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+    })
+    await harness.controller.start()
+    harness.controller.setSummarySegments([
+      { start: 400, end: 401.5, label: '广告：短段' },
+      { start: 500, end: 530, label: '广告：正常段' },
+    ])
+    expect(ui.ads.map((ad) => ad.start)).toEqual([500])
+
+    // notAds 把正常段切得只剩 <2s 碎片时同样丢弃。
+    const cut = await makeHarness({
+      detectResult: { ads: [], source: 'none' },
+      duration: 1800,
+      feedback: {
+        cid: 1,
+        notAds: [{ start: 500, end: 529 }],
+        missedAds: [],
+        updatedAt: 1,
+      },
+    })
+    await cut.controller.start()
+    cut.controller.setSummarySegments([{ start: 500, end: 530, label: '广告：正常段' }])
+    expect(ui.ads).toEqual([])
   })
 })
