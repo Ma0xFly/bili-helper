@@ -64,6 +64,43 @@ describe('readSummaryProgress（容错增量解析）', () => {
     expect(progress.summary).toBeUndefined()
     expect(progress.segments.map((segment) => segment.label)).toEqual(['有效'])
   })
+
+  it('多个连续顶层对象：跨对象提取 summary 与 segments', () => {
+    const split =
+      JSON.stringify({ summary: '跨对象总结' }) +
+      '\n' +
+      JSON.stringify({
+        segments: [
+          { start: 0, end: 120, label: '开场与背景', digest: '介绍背景。' },
+          { start: 120, end: 240, label: '横向对比' },
+        ],
+      })
+    const progress = readSummaryProgress(split)
+    expect(progress.summary).toBe('跨对象总结')
+    expect(progress.segments.map((segment) => segment.label)).toEqual(['开场与背景', '横向对比'])
+    expect(progress.segments[0]?.digest).toBe('介绍背景。')
+  })
+
+  it('多对象带围栏、空白与对象间口水同样可读', () => {
+    const split =
+      '```json\n' +
+      JSON.stringify({ summary: '围栏跨对象总结' }) +
+      '\n\n下面是分段：\n' +
+      JSON.stringify({ segments: [{ start: 0, end: 60, label: '开场' }] }) +
+      '\n```'
+    const progress = readSummaryProgress(split)
+    expect(progress.summary).toBe('围栏跨对象总结')
+    expect(progress.segments.map((segment) => segment.label)).toEqual(['开场'])
+  })
+
+  it('第二个对象被截断时已闭合分段仍可读', () => {
+    const split =
+      JSON.stringify({ summary: '跨对象总结' }) +
+      '\n{"segments":[{"start":0,"end":120,"label":"开场"},{"start":120,"end":240,"label":"半截'
+    const progress = readSummaryProgress(split)
+    expect(progress.summary).toBe('跨对象总结')
+    expect(progress.segments.map((segment) => segment.label)).toEqual(['开场'])
+  })
 })
 
 describe('SummaryStreamTracker（只在有新增时回调）', () => {
@@ -88,5 +125,41 @@ describe('SummaryStreamTracker（只在有新增时回调）', () => {
     const tracker = new SummaryStreamTracker((progress) => events.push(progress))
     tracker.push('模型直接输出的一段总结。')
     expect(events).toEqual([])
+  })
+
+  it('逐字符灌入两个连续对象：summary 先出，segments 逐段累计', () => {
+    const split =
+      JSON.stringify({ summary: '一句话总结' }) +
+      '\n' +
+      JSON.stringify({
+        segments: [
+          { start: 0, end: 120, label: '开场与背景' },
+          { start: 120, end: 240, label: '横向对比' },
+        ],
+      })
+    const events: { summary?: string; labels: string[] }[] = []
+    const tracker = new SummaryStreamTracker((progress) => {
+      events.push({ summary: progress.summary, labels: progress.segments.map((segment) => segment.label) })
+    })
+    for (const char of split) tracker.push(char)
+    expect(events[0]?.summary).toBe('一句话总结')
+    expect(events[0]?.labels).toEqual([])
+    expect(events.filter((event) => event.labels.length > 0).map((event) => event.labels)).toEqual([
+      ['开场与背景'],
+      ['开场与背景', '横向对比'],
+    ])
+  })
+
+  it('第二个对象截断时仍回调已闭合分段', () => {
+    const split =
+      JSON.stringify({ summary: '一句话总结' }) +
+      '\n{"segments":[{"start":0,"end":120,"label":"开场"},{"start":120,"end":240,"label":"半截'
+    const events: { summary?: string; labels: string[] }[] = []
+    const tracker = new SummaryStreamTracker((progress) => {
+      events.push({ summary: progress.summary, labels: progress.segments.map((segment) => segment.label) })
+    })
+    for (const char of split) tracker.push(char)
+    expect(events.at(-1)?.summary).toBe('一句话总结')
+    expect(events.at(-1)?.labels).toEqual(['开场'])
   })
 })

@@ -190,9 +190,21 @@ function readSegments(text: string, objectStart: number): SummarySegment[] {
 
 /** 从当前已收到的全文里尽力读进度；只返回结构完整/合法的片段。 */
 export function readSummaryProgress(text: string): SummaryProgress {
-  const objectStart = text.indexOf('{')
-  if (objectStart < 0) return { segments: [] }
-  return { summary: readSummary(text, objectStart), segments: readSegments(text, objectStart) }
+  let summary: string | undefined
+  const segments: SummarySegment[] = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const objectStart = text.indexOf('{', cursor)
+    if (objectStart < 0) break
+    const range = matchObject(text, objectStart)
+    const currentSummary = readSummary(text, objectStart)
+    if (currentSummary !== undefined) summary = currentSummary
+    segments.push(...readSegments(text, objectStart))
+    // 当前对象还没闭合（截断）：尽力读出已闭合字段后停止，后续内容都属于它内部。
+    if (range === null) break
+    cursor = range.end + 1
+  }
+  return { summary, segments }
 }
 
 /**

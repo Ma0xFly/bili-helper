@@ -42,6 +42,7 @@ const SUMMARY_SYSTEM_PROMPT = [
   SUMMARY_SCHEMA_TEXT,
   '- summary 用中文 Markdown；segments 按上述分段规则组织，start/end 对齐字幕时间戳（秒），无法可靠分段时返回空数组 []。',
   '- points 只在能取出明确时间点时给；取不到时间就省略该字段，不要编造时间。',
+  '- summary 与 segments 必须放在同一个 JSON 对象内，不要拆成多个对象输出。',
 ].join('\n')
 
 const CHAT_SYSTEM_PROMPT = [
@@ -197,7 +198,88 @@ export function buildChatMessages(input: ChatInput): OpenAiChatMessage[] {
   return messages
 }
 
-// 从模型输出中尽力挖出 JSON：先整段解析，再剥 ```json 围栏，最后取首尾花括号截取。
+function matchJsonContainerEnd(text: string, start: number): number | null {
+  const stack: string[] = []
+  let i = start
+  while (i < text.length) {
+    const char = text[i]
+    if (char === '"') {
+      i += 1
+      while (i < text.length) {
+        if (text[i] === '\\') i += 2
+        else if (text[i] === '"') {
+          i += 1
+          break
+        } else i += 1
+      }
+      continue
+    }
+    if (char === '{' || char === '[') stack.push(char === '{' ? '}' : ']')
+    else if (char === '}' || char === ']') {
+      if (stack.pop() !== char) return null
+      if (stack.length === 0) return i
+    }
+    i += 1
+  }
+  return null
+}
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 顺序收集文本里的顶层 JSON 对象（字符串感知）：
+ * 顶层数组整体跳过，解析失败的外层对象整段跳过，绝不向内层下钻。
+ */
+function collectTopLevelJsonObjects(text: string): Record<string, unknown>[] {
+  const objects: Record<string, unknown>[] = []
+  let index = 0
+  while (index < text.length) {
+    const char = text[index]
+    if (char !== '{' && char !== '[') {
+      index += 1
+      continue
+    }
+    const end = matchJsonContainerEnd(text, index)
+    if (end === null) break
+    if (char === '{') {
+      try {
+        const parsed: unknown = JSON.parse(text.slice(index, end + 1))
+        if (isPlainJsonObject(parsed)) objects.push(parsed)
+      } catch {
+        // 外层对象本身非法：整段跳过，不把内部嵌套对象误当顶层。
+      }
+    }
+    index = end + 1
+  }
+  return objects
+}
+
+/** 统计文本里真正顶层 JSON 对象的数量（供坏缓存自愈等调用方判断是否多对象）。 */
+export function countTopLevelJsonObjects(text: string): number {
+  return collectTopLevelJsonObjects(text).length
+}
+
+/** 跨对象合并顶层字段：同名数组按出现顺序累计（与渐进解析口径一致），其他字段后者覆盖前者。 */
+function mergeTopLevelJsonObjects(objects: Record<string, unknown>[]): Record<string, unknown> {
+  const merged: Record<string, unknown> = {}
+  for (const object of objects) {
+    for (const [key, value] of Object.entries(object)) {
+      const previous = merged[key]
+      if (Array.isArray(previous) && Array.isArray(value)) {
+        merged[key] = [...previous, ...value]
+      } else {
+        merged[key] = value
+      }
+    }
+  }
+  return merged
+}
+
+// 从模型输出中尽力挖出 JSON：先整段解析，再解析围栏（围栏内是数组/标量直接返回；
+// 是对象则继续与围栏外顶层对象合并），最后收集顶层对象按顶层字段合并；
+// 模型偶尔拆成多个连续或分别围栏的顶层对象，跳过非法容器后能收集到多个就合并，避免整段退化。
 export function extractJson(text: string): unknown {
   const trimmed = text.trim()
   if (trimmed === '') return null
@@ -209,20 +291,18 @@ export function extractJson(text: string): unknown {
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (fenced && fenced[1] !== undefined) {
     try {
-      return JSON.parse(fenced[1].trim())
+      const parsed: unknown = JSON.parse(fenced[1].trim())
+      if (!isPlainJsonObject(parsed)) return parsed
+      const objects = collectTopLevelJsonObjects(trimmed)
+      if (objects.length >= 2) return mergeTopLevelJsonObjects(objects)
+      return parsed
     } catch {
-      // 继续走退化路径。
+      // 围栏内不是单个合法 JSON（可能含多个对象或前后夹带对象），继续走顶层对象收集。
     }
   }
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(trimmed.slice(start, end + 1))
-    } catch {
-      // 返回 null 走整体退化。
-    }
-  }
+  const objects = collectTopLevelJsonObjects(trimmed)
+  if (objects.length === 1) return objects[0]
+  if (objects.length >= 2) return mergeTopLevelJsonObjects(objects)
   return null
 }
 

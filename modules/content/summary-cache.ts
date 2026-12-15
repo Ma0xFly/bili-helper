@@ -7,7 +7,12 @@
 // cid 缺失（分 P 信息未就绪）不读不写——不同分 P 的总结不能混用。
 
 import type { SummarySegment } from '../ai/port'
-import { parseDigest, parsePoints } from '../ai/prompts'
+import {
+  countTopLevelJsonObjects,
+  parseDigest,
+  parsePoints,
+  parseSummarizeResponse,
+} from '../ai/prompts'
 import { browser } from '../shared/browser'
 
 export const SUMMARY_CACHE_STORAGE_KEY = 'biliHelperSummaryCache'
@@ -70,6 +75,23 @@ function normalizeSegments(raw: unknown): SummarySegment[] {
   return segments
 }
 
+/**
+ * 旧版本把模型拆成多个对象的原始 JSON 退化成 summary 落盘；读取时用修复后的解析还原。
+ * 整条 summary 本身是 JSON 文本（或只包着 JSON 的围栏），或普通文本里含 >=2 个顶层 JSON 对象
+ * （如「以下是总结：」+ 两个对象）才尝试；只夹带单个 JSON 示例的正常 Markdown 条目原样保留。
+ */
+function healDegradedSummary(
+  summary: string,
+): { summary: string; segments: SummarySegment[] } | null {
+  const trimmed = summary.trim()
+  const startsWithJson = trimmed.startsWith('{') || /^```(?:json)?\s*\{/.test(trimmed)
+  if (!startsWithJson && countTopLevelJsonObjects(trimmed) < 2) return null
+  const parsed = parseSummarizeResponse(summary)
+  const segments = normalizeSegments(parsed.segments)
+  if (parsed.summary.trim() === trimmed && segments.length === 0) return null
+  return { summary: parsed.summary, segments }
+}
+
 /** 条目归一：形状/类型不对，或 summary 为空串 → 整体丢弃（视为无缓存）。 */
 function normalizeEntry(raw: unknown): SummaryCacheEntry | null {
   if (typeof raw !== 'object' || raw === null) return null
@@ -79,7 +101,15 @@ function normalizeEntry(raw: unknown): SummaryCacheEntry | null {
   const summary = typeof record.summary === 'string' ? record.summary : ''
   if (bvid === '' || cid === null || summary.trim() === '') return null
   const savedAt = asFiniteNumber(record.savedAt) ?? 0
-  return { bvid, cid, summary, segments: normalizeSegments(record.segments), savedAt }
+  const storedSegments = normalizeSegments(record.segments)
+  const healed = healDegradedSummary(summary)
+  return {
+    bvid,
+    cid,
+    summary: healed?.summary ?? summary,
+    segments: healed && healed.segments.length > 0 ? healed.segments : storedSegments,
+    savedAt,
+  }
 }
 
 function normalizeMap(raw: unknown): SummaryCacheShape {

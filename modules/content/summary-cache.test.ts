@@ -90,6 +90,82 @@ describe('writeSummaryCache / readSummaryCache', () => {
     expect(await readSummaryCache('BV1dd', 5)).toBeNull()
   })
 
+  it('坏缓存读侧自愈：summary 是拆成两个对象的原始 JSON 文本时还原正文与分段', async () => {
+    const degraded =
+      JSON.stringify({ summary: '# 一句话总结\n横评八款耳机' }) +
+      '\n' +
+      JSON.stringify({ segments: SEGMENTS })
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:6': { bvid: 'BV1ff', cid: 6, summary: degraded, segments: [], savedAt: 6 },
+      },
+    })
+    const entry = await readSummaryCache('BV1ff', 6)
+    expect(entry).not.toBeNull()
+    expect(entry?.bvid).toBe('BV1ff')
+    expect(entry?.cid).toBe(6)
+    expect(entry?.savedAt).toBe(6)
+    expect(entry?.summary).toBe('# 一句话总结\n横评八款耳机')
+    expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
+  it('坏缓存自愈时 JSON 无分段则保留已有合法分段，不丢条目', async () => {
+    const degraded =
+      JSON.stringify({ summary: '真正的正文' }) + '\n' + JSON.stringify({ segments: [] })
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:7': { bvid: 'BV1ff', cid: 7, summary: degraded, segments: SEGMENTS, savedAt: 7 },
+      },
+    })
+    const entry = await readSummaryCache('BV1ff', 7)
+    expect(entry).not.toBeNull()
+    expect(entry?.summary).toBe('真正的正文')
+    expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
+  it('坏缓存读侧自愈：带前导说明的多对象原始 JSON 也还原正文与分段', async () => {
+    const degraded =
+      '以下是总结：\n' +
+      JSON.stringify({ summary: '# 带前缀的总结\n正文' }) +
+      '\n' +
+      JSON.stringify({ segments: SEGMENTS })
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:9': { bvid: 'BV1ff', cid: 9, summary: degraded, segments: [], savedAt: 9 },
+      },
+    })
+    const entry = await readSummaryCache('BV1ff', 9)
+    expect(entry).not.toBeNull()
+    expect(entry?.summary).toBe('# 带前缀的总结\n正文')
+    expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
+  it('正常 Markdown 条目（含示例 JSON 代码块）原样返回，不误自愈', async () => {
+    const summary =
+      '# 标题\n\n示例：\n```json\n{"summary":"示例","segments":[]}\n```'
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:8': { bvid: 'BV1ff', cid: 8, summary, segments: SEGMENTS, savedAt: 8 },
+      },
+    })
+    const entry = await readSummaryCache('BV1ff', 8)
+    expect(entry?.summary).toBe(summary)
+    expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
+  it('带前导说明但只有一个围栏 JSON 示例的 Markdown 原样返回', async () => {
+    const summary =
+      '以下是说明：\n```json\n{"summary":"示例","segments":[]}\n```'
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:10': { bvid: 'BV1ff', cid: 10, summary, segments: SEGMENTS, savedAt: 10 },
+      },
+    })
+    const entry = await readSummaryCache('BV1ff', 10)
+    expect(entry?.summary).toBe(summary)
+    expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
   it('超上限按 savedAt 淘汰最旧（LRU）', async () => {
     for (let index = 0; index < SUMMARY_CACHE_LIMIT + 3; index += 1) {
       const raw = (await chrome.storage.local.get(SUMMARY_CACHE_STORAGE_KEY)) as Record<

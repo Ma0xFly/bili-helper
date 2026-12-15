@@ -59,6 +59,14 @@ describe('总结提示词', () => {
     expect(user).toContain('[00:05] 大家好，今天横评八款耳机')
     expect(user).toContain('[30s] 前排！')
   })
+
+  it('输出协议要求 summary 与 segments 放在同一个 JSON 对象内', () => {
+    const messages = buildSummaryMessages({ ...CONTEXT })
+    const system = messages[0]?.content ?? ''
+    expect(system).toContain(
+      'summary 与 segments 必须放在同一个 JSON 对象内，不要拆成多个对象输出',
+    )
+  })
 })
 
 describe('提问提示词', () => {
@@ -119,6 +127,73 @@ describe('extractJson', () => {
     expect(extractJson('完全不是 JSON')).toBeNull()
     expect(extractJson('')).toBeNull()
   })
+
+  it('多个连续顶层对象按顶层字段合并', () => {
+    const text =
+      '{"summary":"s"}\n' +
+      '{"segments":[{"start":0,"end":10,"label":"开场"}]}'
+    expect(extractJson(text)).toEqual({
+      summary: 's',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+  })
+
+  it('围栏、空白与对象间少量口水不影响多对象合并', () => {
+    const text =
+      '好的，如下：\n```json\n' +
+      '{"summary":"s"}\n\n' +
+      '下面是分段：\n' +
+      '{"segments":[{"start":0,"end":10,"label":"开场"}]}\n' +
+      '```\n希望有帮助'
+    expect(extractJson(text)).toEqual({
+      summary: 's',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+  })
+
+  it('围栏对象后还有额外顶层对象时合并全部', () => {
+    const text =
+      '```json\n{"summary":"s"}\n```\n' +
+      '{"segments":[{"start":0,"end":10,"label":"开场"}]}'
+    expect(extractJson(text)).toEqual({
+      summary: 's',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+  })
+
+  it('分别围栏的两个顶层对象同样合并', () => {
+    const text =
+      '```json\n{"summary":"s"}\n```\n' +
+      '```json\n{"segments":[{"start":0,"end":10,"label":"开场"}]}\n```'
+    expect(extractJson(text)).toEqual({
+      summary: 's',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+  })
+
+  it('围栏内的数组或标量保持原样返回', () => {
+    expect(extractJson('```json\n[{"a":1},{"b":2}]\n```')).toEqual([{ a: 1 }, { b: 2 }])
+    expect(extractJson('```json\n42\n```')).toBe(42)
+  })
+
+  it('不把 JSON 数组或非法外层对象里的嵌套对象当顶层合并', () => {
+    expect(extractJson('前言 [{"a":1},{"b":2}] 后记')).toBeNull()
+    expect(extractJson('{broken: {"a":1}, other: {"b":2}}')).toBeNull()
+  })
+
+  it('多个对象的同名数组字段按顺序累计（与流式解析一致）', () => {
+    const text =
+      JSON.stringify({ summary: 's', segments: [{ start: 0, end: 10, label: '开场' }] }) +
+      '\n' +
+      JSON.stringify({ segments: [{ start: 10, end: 20, label: '正片' }] })
+    expect(extractJson(text)).toEqual({
+      summary: 's',
+      segments: [
+        { start: 0, end: 10, label: '开场' },
+        { start: 10, end: 20, label: '正片' },
+      ],
+    })
+  })
 })
 
 describe('parseSummarizeResponse（先解析后退化）', () => {
@@ -157,6 +232,66 @@ describe('parseSummarizeResponse（先解析后退化）', () => {
 
     const wrongShape = parseSummarizeResponse(JSON.stringify({ nope: true }))
     expect(wrongShape).toEqual({ summary: JSON.stringify({ nope: true }), segments: [] })
+  })
+
+  it('两个连续对象（summary 对象 + segments 对象）合并为正常结构', () => {
+    const raw =
+      JSON.stringify({ summary: '一句话总结' }) +
+      '\n' +
+      JSON.stringify({
+        segments: [
+          { start: 0, end: 57, label: '记忆问题引入', digest: '介绍记忆局限。', points: [{ start: 17, text: '要点' }] },
+        ],
+      })
+    expect(parseSummarizeResponse(raw)).toEqual({
+      summary: '一句话总结',
+      segments: [
+        { start: 0, end: 57, label: '记忆问题引入', digest: '介绍记忆局限。', points: [{ start: 17, text: '要点' }] },
+      ],
+    })
+  })
+
+  it('带围栏与空白的多对象同样解析；非 JSON 仍退化原文', () => {
+    const raw =
+      '```json\n' +
+      JSON.stringify({ summary: '围栏总结' }) +
+      '\n\n' +
+      JSON.stringify({ segments: [{ start: 0, end: 10, label: '开场' }] }) +
+      '\n```'
+    expect(parseSummarizeResponse(raw)).toEqual({
+      summary: '围栏总结',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+    expect(parseSummarizeResponse('模型直接输出的一段文字总结。')).toEqual({
+      summary: '模型直接输出的一段文字总结。',
+      segments: [],
+    })
+  })
+
+  it('围栏对象 + 后续顶层对象解析为正常结构，不退化原文', () => {
+    const raw =
+      '```json\n' +
+      JSON.stringify({ summary: '围栏总结' }) +
+      '\n```\n' +
+      JSON.stringify({ segments: [{ start: 0, end: 10, label: '开场' }] })
+    expect(parseSummarizeResponse(raw)).toEqual({
+      summary: '围栏总结',
+      segments: [{ start: 0, end: 10, label: '开场' }],
+    })
+  })
+
+  it('跨对象 segments 按顺序累计而非后者覆盖', () => {
+    const raw =
+      JSON.stringify({ summary: '一句话总结', segments: [{ start: 0, end: 10, label: '开场' }] }) +
+      '\n' +
+      JSON.stringify({ segments: [{ start: 10, end: 20, label: '正片' }] })
+    expect(parseSummarizeResponse(raw)).toEqual({
+      summary: '一句话总结',
+      segments: [
+        { start: 0, end: 10, label: '开场' },
+        { start: 10, end: 20, label: '正片' },
+      ],
+    })
   })
 
   it('空输出退化为空 summary 空 segments，不抛错', () => {
