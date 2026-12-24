@@ -69,6 +69,10 @@
 
 <img src="docs/screenshots/video-chat.png" alt="视频页 AI 提问面板">
 
+**设置 · 概览**：AI 去广告状态、今日跳过 / 省下时间 / 今日拦截、核心开关与最近运行情况。
+
+<img src="docs/screenshots/options-overview.png" alt="设置页 概览">
+
 **设置 · 视频体验（过滤视频 tab）**：八维度筛选规则、今日拦截计数与可审计的拦截明细。
 
 <img src="docs/screenshots/options-filter-log.png" alt="设置页 过滤视频与拦截明细">
