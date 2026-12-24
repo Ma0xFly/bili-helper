@@ -7,7 +7,7 @@
 // 中途失败是终态，不重试也不换源——界面说明、面板错误提示与 backend/resolve.ts 注释三处同口径。
 // 端点读写只经 modules/settings 助手。其余分组（服务器独立页签/过滤/净化/布局/增强）仍为占位。
 
-import { computed, onMounted, onUnmounted, reactive, ref, shallowRef } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { testChatEndpoint, testEmbeddingEndpoint } from '../../modules/ai/endpoint-test'
 import type { EndpointTestResult } from '../../modules/ai/endpoint-test'
 import { listModels } from '../../modules/ai/llm/client'
@@ -54,8 +54,14 @@ import {
   exportBackupText,
   parseBackup,
 } from '../../modules/settings/backup'
-import { FEATURE_GROUPS } from '../../modules/features/config'
+import {
+  readFeatureConfig,
+  readFeatureStats,
+  setFeatureEnabled,
+} from '../../modules/features/config'
 import type { FeatureGroupId } from '../../modules/features/config'
+import { readDailyStats } from '../../modules/content/stats'
+import { todayString } from '../../modules/content/logic'
 import {
   CORPUS_LOOKUP_WINDOW_SECONDS,
   lookupCorpusCandidates,
@@ -73,39 +79,46 @@ import type { AdFeedbackStats } from '../../modules/content/feedback-stats'
 import FeaturesSection from './FeaturesSection.vue'
 import ModelCombo from './ModelCombo.vue'
 
-// 侧栏分组：AI 助手 + 三个功能组（过滤视频/布局优化/功能增强）。
-// 「净化」按 PRD 砍掉不再出现；旧占位组（服务器等）一并移除——服务器配置在 AI 助手内。
-/**
- * 侧栏两大类的页面表：AI 助手拆成 6 个聚焦页（连接 / 总开关 / 识别 / 词库 / 备份 / 诊断），
- * 功能沿用功能注册表的两组。原先 AI 组是 8 张卡挤在一列里长滚，现在每页只放一到两张卡。
- */
-type AiPageKey = 'connect' | 'switches' | 'detect' | 'corpus' | 'backup' | 'diagnostics'
+// 侧栏 5 个顶层页（概览 / 服务与方案 / AI 功能 / 视频体验 / 备份与诊断），按用户目标分组；
+// 原 8 个同级页吸收进页内 tab。页面切换与页内 tab 都是本地状态，不持久化。
+type OptionsPageKey = 'overview' | 'service' | 'aifeature' | 'video' | 'maintain'
+type AiFeatureTab = 'ad' | 'panel' | 'corpus'
+type MaintainTab = 'backup' | 'diag' | 'feedback'
 
-interface AiPage {
-  key: AiPageKey
-  label: string
-}
-
-const AI_PAGES: AiPage[] = [
-  { key: 'connect', label: '连接' },
-  { key: 'switches', label: '总开关' },
-  { key: 'detect', label: '去广告识别' },
-  { key: 'corpus', label: '广告词库' },
-  { key: 'backup', label: '备份' },
-  { key: 'diagnostics', label: '诊断' },
+const NAV_GROUPS: { label?: string; items: { key: OptionsPageKey; label: string }[] }[] = [
+  { items: [{ key: 'overview', label: '概览' }] },
+  {
+    label: 'AI 助手',
+    items: [
+      { key: 'service', label: '服务与方案' },
+      { key: 'aifeature', label: 'AI 功能' },
+    ],
+  },
+  { label: '播放与页面', items: [{ key: 'video', label: '视频体验' }] },
+  { label: '维护', items: [{ key: 'maintain', label: '备份与诊断' }] },
 ]
 
-/** 当前页键：6 个 AI 页 + 2 个功能组共用一枚 active（驱动侧栏高亮与页内 v-show）。 */
-const active = ref<AiPageKey | FeatureGroupId>('connect')
+const AI_TABS: { key: AiFeatureTab; label: string }[] = [
+  { key: 'ad', label: '去广告' },
+  { key: 'panel', label: '总结与提问' },
+  { key: 'corpus', label: '广告词库' },
+]
 
-const activeGroupId = computed<FeatureGroupId | null>(() =>
-  active.value === 'filter' || active.value === 'enhance' ? active.value : null,
-)
+const MAINTAIN_TABS: { key: MaintainTab; label: string }[] = [
+  { key: 'backup', label: '备份' },
+  { key: 'diag', label: '诊断' },
+  { key: 'feedback', label: '纠错统计' },
+]
 
-/** 功能页标题（与侧栏同源）。 */
-const activeGroupTitle = computed(
-  () => FEATURE_GROUPS.find((group) => group.id === activeGroupId.value)?.title ?? '功能',
-)
+/** 当前顶层页（驱动侧栏高亮与页内 v-show）；默认首屏是概览。 */
+const active = ref<OptionsPageKey>('overview')
+const aiTab = ref<AiFeatureTab>('ad')
+const videoTab = ref<FeatureGroupId>('filter')
+const maintainTab = ref<MaintainTab>('backup')
+
+function openPage(page: OptionsPageKey): void {
+  active.value = page
+}
 
 interface FormModel {
   apiUrl: string
@@ -210,7 +223,67 @@ onMounted(async () => {
   // 另一个标签页/方案/备份导入改了设置：把远端字段合并进草稿，不静默丢、也不覆盖正在编辑的字段。
   startStorageWatch()
   void loadProfiles()
+  void loadOverview()
 })
+
+watch(active, (page) => {
+  // 切页时清掉上一页的即时开关回执，避免在另一页复现旧反馈。
+  settingHint.value = null
+  if (page === 'overview') void loadOverview()
+  if (page === 'maintain') void loadFailures()
+})
+
+/** 页签键盘切换：←/→ 环绕、Home/End 到首尾；选中后焦点跟随（ARIA tabs 模式）。 */
+function cycleTab(
+  event: KeyboardEvent,
+  keys: readonly string[],
+  current: string,
+  apply: (next: string) => void,
+  idPrefix: string,
+): void {
+  const index = keys.indexOf(current)
+  let nextIndex = index
+  if (event.key === 'ArrowRight') nextIndex = (index + 1) % keys.length
+  else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + keys.length) % keys.length
+  else if (event.key === 'Home') nextIndex = 0
+  else if (event.key === 'End') nextIndex = keys.length - 1
+  else return
+  event.preventDefault()
+  const next = keys[nextIndex]
+  if (next === undefined) return
+  apply(next)
+  void nextTick(() => {
+    const element = document.getElementById(`${idPrefix}${next}`)
+    if (element instanceof HTMLElement) element.focus()
+  })
+}
+
+const AI_TAB_KEYS = AI_TABS.map((tab) => tab.key)
+const MAINTAIN_TAB_KEYS = MAINTAIN_TABS.map((tab) => tab.key)
+
+function onAiTabKeydown(event: KeyboardEvent): void {
+  cycleTab(
+    event,
+    AI_TAB_KEYS,
+    aiTab.value,
+    (next) => {
+      aiTab.value = next as AiFeatureTab
+    },
+    'aifeature-tab-',
+  )
+}
+
+function onMaintainTabKeydown(event: KeyboardEvent): void {
+  cycleTab(
+    event,
+    MAINTAIN_TAB_KEYS,
+    maintainTab.value,
+    (next) => {
+      maintainTab.value = next as MaintainTab
+    },
+    'maintain-tab-',
+  )
+}
 
 function formPatch(): Partial<AiSettings> {
   const saved = savedSettings.value
@@ -340,6 +413,8 @@ const embedModelHint = computed(() =>
 // 去广告专用端点（省 token）：默认折叠，留空继承对话端点。定界是约束很强的结构化任务，
 // 便宜模型（flash 档）够用；这里只影响去广告，总结/提问仍走对话端点。
 const detectOpen = ref(false)
+// 服务器转发也在「高级」折叠里（开关未开时默认收起，标题行显示当前状态）。
+const serverOpen = ref(false)
 const resolvedDetect = computed(() => resolveDetectEndpoint(form))
 const detectBaseInherits = computed(() => form.detectApiUrl.trim() === '')
 const detectKeyInherits = computed(() => form.detectApiKey.trim() === '')
@@ -676,10 +751,10 @@ const creatingProfile = ref(false)
 const profileName = ref('')
 /** 新建方案区的反馈（校验失败 / 存好 / 取消）。 */
 const draftHint = ref<Feedback | null>(null)
-/** 去广告识别页共用保存条的反馈：该页没有方案卡，草稿校验/存好结果必须在这里可见。 */
+/** 服务页共用保存条的反馈：草稿校验/存好、方案应用/删除结果都在这里可见（不重复渲染）。 */
 const actionsFeedback = computed<Feedback | null>(() => {
-  if (active.value !== 'detect') return null
-  return creatingProfile.value ? draftHint.value : profileHint.value
+  if (creatingProfile.value) return draftHint.value
+  return profileHint.value ?? draftHint.value
 })
 /** 方案名与已有方案重名：提示会覆盖，避免以为存成了两个。 */
 const overwritesExisting = computed(
@@ -719,6 +794,8 @@ async function loadProfiles(): Promise<void> {
 /** 备份当前表格并清空「对话端点」这几项，进入新建方案模式。 */
 function startProfileDraft(): void {
   if (creatingProfile.value) return
+  // 新草稿开始：清掉旧的方案操作反馈，避免取消草稿时被旧提示盖住。
+  profileHint.value = null
   profileDraftBackup.value = {
     apiUrl: form.apiUrl,
     apiKey: form.apiKey,
@@ -779,8 +856,138 @@ function cancelProfileDraft(): void {
   draftHint.value = { kind: 'warn', text: '已取消新建，正在用的配置原样保留' }
 }
 
+// ---------- 概览（状态 hero / 今日数字 / 最近运行情况 / 快捷入口） ----------
+interface OverviewStats {
+  skippedSegments: number
+  savedSeconds: number
+  blockedToday: number
+}
+
+const overviewStats = reactive<OverviewStats>({
+  skippedSegments: 0,
+  savedSeconds: 0,
+  blockedToday: 0,
+})
+const pageDarkEnabled = ref(false)
+const pageDarkBusy = ref(false)
+
+const savedMinutes = computed(() => Math.floor(overviewStats.savedSeconds / 60))
+const savedSecondsRemainder = computed(() => Math.floor(overviewStats.savedSeconds % 60))
+
+/** 向量端点是否单独配过（否则继承对话端点）。 */
+const embedUsesOwn = computed(
+  () =>
+    form.embedBaseUrl.trim() !== '' ||
+    form.embedKey.trim() !== '' ||
+    form.embedModel.trim() !== '',
+)
+
+/** 概览页头的唯一状态 badge（服务页另有端点状态 badge，其它页不重复放 chips）。 */
+const overviewBadge = computed<{ kind: 'ok' | 'warn'; text: string }>(() => {
+  if (!endpointReady.value) return { kind: 'warn', text: '端点未配置' }
+  if (form.adSkipEnabled) return { kind: 'ok', text: '运行正常' }
+  return { kind: 'ok', text: '端点已配置' }
+})
+
+const heroTitle = computed(() => {
+  if (form.adSkipEnabled && endpointReady.value) return '已开启，正在后台识别恰饭段'
+  if (form.adSkipEnabled) return '已开启，但还没配置对话端点'
+  if (endpointReady.value) return '已关闭，打开开关即可自动跳过恰饭段'
+  return '未开启，先在「服务与方案」配置端点'
+})
+
 /**
- * 存为方案：快照取当前表单的 10 个方案字段（含草稿期间在去广告识别页改的
+ * 最近一次检测开销聚合（最近 N 次模型 / 缓存 / 无字幕或无信号跳过 / 零广告调用）。
+ * path='none' 同时覆盖「无字幕」「未配置端点」「无弱信号未做全文兜底」，不能笼统写成无字幕。
+ */
+const recentRunSummary = computed(() => {
+  const list = costs.value
+  if (list.length === 0) return null
+  const modelCalls = list.filter((item) => item.llmCalls > 0).length
+  const cacheHits = list.filter((item) => item.path === 'cache').length
+  const skipped = list.filter((item) => item.path === 'none').length
+  const zeroAdModelCalls = list.filter((item) => item.llmCalls > 0 && item.ads === 0).length
+  return { total: list.length, modelCalls, cacheHits, skipped, zeroAdModelCalls }
+})
+
+async function loadOverview(): Promise<void> {
+  try {
+    const daily = await readDailyStats()
+    if (daily !== null && daily.date === todayString()) {
+      overviewStats.skippedSegments = daily.skippedKeys.length
+      overviewStats.savedSeconds = daily.savedSeconds
+    } else {
+      overviewStats.skippedSegments = 0
+      overviewStats.savedSeconds = 0
+    }
+  } catch {
+    overviewStats.skippedSegments = 0
+    overviewStats.savedSeconds = 0
+  }
+  try {
+    const stats = await readFeatureStats()
+    overviewStats.blockedToday = Object.values(stats).reduce(
+      (sum, entry) => sum + (entry?.totalBlocked ?? 0),
+      0,
+    )
+  } catch {
+    overviewStats.blockedToday = 0
+  }
+  try {
+    pageDarkEnabled.value = (await readFeatureConfig('pageDarkFollow')).enabled
+  } catch {
+    // 读失败保留上一次已知状态；开关操作会再给可见错误。
+  }
+}
+
+/** 概览「页面深色跟随浏览器」走功能存储（与视频体验-功能增强里同一个开关）。 */
+async function onTogglePageDark(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const enabled = input.checked
+  pageDarkBusy.value = true
+  settingHint.value = null
+  try {
+    const entry = await setFeatureEnabled('pageDarkFollow', enabled)
+    pageDarkEnabled.value = entry.enabled
+    settingHint.value = {
+      kind: 'ok',
+      text: `已${entry.enabled ? '开启' : '关闭'}页面深色跟随浏览器`,
+    }
+  } catch (error) {
+    input.checked = !enabled
+    pageDarkEnabled.value = !enabled
+    settingHint.value = {
+      kind: 'fail',
+      text: `保存失败：${error instanceof Error ? error.message : String(error)}`,
+    }
+  } finally {
+    pageDarkBusy.value = false
+  }
+}
+
+function openDetectEndpoints(): void {
+  advancedOpen.value = true
+  detectOpen.value = true
+  active.value = 'service'
+}
+
+function openDiagnostics(): void {
+  maintainTab.value = 'diag'
+  active.value = 'maintain'
+}
+
+function openCorpus(): void {
+  aiTab.value = 'corpus'
+  active.value = 'aifeature'
+}
+
+function openFilterTab(): void {
+  videoTab.value = 'filter'
+  active.value = 'video'
+}
+
+/**
+ * 存为方案：快照取当前表单的 10 个方案字段（含草稿期间在「服务与方案-高级」改的
  * 向量端点与运行模式/服务器）；去广告专用端点不属于方案，随后与其他字段一起恢复草稿前值。
  */
 async function saveProfileAsDraft(): Promise<void> {
@@ -1253,102 +1460,306 @@ onMounted(loadFeedbackStats)
 
 <template>
   <div class="options-shell">
-    <nav class="sidebar" aria-label="设置分组">
-      <span class="sidebar-title">设置</span>
-      <span class="sidebar-section">AI 助手</span>
-      <button
-        v-for="page in AI_PAGES"
-        :key="page.key"
-        type="button"
-        class="sidebar-item"
-        :class="{ active: active === page.key }"
-        :aria-current="active === page.key ? 'page' : undefined"
-        @click="active = page.key"
-      >
-        {{ page.label }}
-      </button>
-      <span class="sidebar-section">功能</span>
-      <button
-        v-for="group in FEATURE_GROUPS"
-        :key="group.id"
-        type="button"
-        class="sidebar-item"
-        :class="{ active: active === group.id }"
-        :aria-current="active === group.id ? 'page' : undefined"
-        @click="active = group.id"
-      >
-        {{ group.title }}
-      </button>
-    </nav>
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">b</div>
+        <div>
+          <div class="brand-name">B站智能助手</div>
+          <div class="brand-sub">设置</div>
+        </div>
+      </div>
+      <nav class="nav-list" aria-label="设置导航">
+        <div v-for="(group, groupIndex) in NAV_GROUPS" :key="groupIndex" class="nav-group">
+          <span v-if="group.label" class="sidebar-section">{{ group.label }}</span>
+          <button
+            v-for="item in group.items"
+            :key="item.key"
+            type="button"
+            class="sidebar-item"
+            :class="{ active: active === item.key }"
+            :aria-current="active === item.key ? 'page' : undefined"
+            @click="openPage(item.key)"
+          >
+            <svg
+              v-if="item.key === 'overview'"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="1.6" />
+              <rect x="14" y="3" width="7" height="7" rx="1.6" />
+              <rect x="3" y="14" width="7" height="7" rx="1.6" />
+              <rect x="14" y="14" width="7" height="7" rx="1.6" />
+            </svg>
+            <svg
+              v-else-if="item.key === 'service'"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            >
+              <path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <svg
+              v-else-if="item.key === 'aifeature'"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            >
+              <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
+              <path d="M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16z" />
+            </svg>
+            <svg
+              v-else-if="item.key === 'video'"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            >
+              <rect x="3" y="4" width="18" height="14" rx="2.5" />
+              <path d="M8 21h8M12 18v3M10 8.5l4 2.5-4 2.5z" />
+            </svg>
+            <svg
+              v-else
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            >
+              <path d="M12 3l7 3v5c0 4.2-2.8 7.4-7 9-4.2-1.6-7-4.8-7-9V6l7-3z" />
+              <path d="M9 12l2 2 4-4" />
+            </svg>
+            {{ item.label }}
+          </button>
+        </div>
+      </nav>
+      <div class="sidebar-foot">配置只保存在本机浏览器</div>
+    </aside>
 
     <main class="content">
-      <section v-show="active === 'connect'" class="page" aria-label="连接">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>连接</h1>
-            <p class="content-sub">配置 AI 端点与转发方式；多套连接可存成命名方案一键换家（方案只含连接字段，不含功能开关）。</p>
+      <!-- ================= 概览 ================= -->
+      <section v-show="active === 'overview'" class="page" aria-label="概览">
+        <header class="page-head">
+          <div>
+            <h1>概览</h1>
+            <p class="page-sub">管理 AI 服务、功能开关与页面体验。改动分为「即时生效」与「保存生效」两类，下面会标清楚。</p>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
+          <span class="head-badge" :class="overviewBadge.kind">
+            <span class="dot" aria-hidden="true"></span>{{ overviewBadge.text }}
+          </span>
         </header>
-
         <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
 
-          <section class="card chat-endpoint-card" :class="{ 'is-draft': creatingProfile }" aria-labelledby="chat-endpoint-title">
-            <h2 id="chat-endpoint-title" class="card-title">对话端点（总结 / 提问）</h2>
-            <p class="card-note">
-              总结 / 提问必须有对话端点；只配向量端点时去广告自动走「极速匹配」（纯检索定界，精度略低、零对话开销）。
-            </p>
-            <p v-if="!localEndpointsInUse" class="card-note">
-              当前全部请求走服务器转发，这里的端点不会被使用；开启「服务器失败时回退」或关掉服务器开关即恢复直连。
-            </p>
-            <div class="profile-draft">
-              <div v-if="!creatingProfile" class="profile-draft-row">
-                <button type="button" class="ghost" aria-label="新建方案" @click="startProfileDraft">
-                  新建方案
-                </button>
-                <span class="field-hint profile-draft-hint">
-                  点一下把下面这张表清空，填一套新的连接配置存成命名方案。正在用的配置不受影响——取消或存完都会原样恢复。
-                </span>
-              </div>
-              <div v-else class="profile-draft-row">
-                <label class="field profile-name-field">
-                  <span class="field-label">方案名称</span>
-                  <input v-model="profileName" type="text" aria-label="方案名称" placeholder="例如：公司网关" />
-                </label>
-                <button type="button" class="ghost" aria-label="取消新建方案" @click="cancelProfileDraft">
-                  取消
-                </button>
-              </div>
-              <p v-if="creatingProfile" class="field-hint">
-                正在新建方案：下面这张表已清空，填完点下方「存为方案」。向量端点 / 运行模式 / 服务器默认沿用当前设置，可在对应页修改（属于本方案草稿）；去广告专用端点不属于方案。
-              </p>
-              <p v-if="creatingProfile && overwritesExisting" class="field-hint profile-warn">
-                已有同名方案，存下来会覆盖它。
-              </p>
-              <div v-if="draftHint" class="feedback" :class="draftHint.kind" aria-live="polite">
-                <span class="badge" aria-hidden="true">
-                  {{ draftHint.kind === 'ok' ? '✓' : draftHint.kind === 'warn' ? '!' : '✕' }}
-                </span>
-                <span>{{ draftHint.text }}</span>
-              </div>
+        <div class="hero">
+          <div class="hero-main">
+            <div class="hero-kicker">AI 去广告</div>
+            <h2>{{ heroTitle }}</h2>
+            <p>检测在观看约 15 秒后自动开始，识别到广告段前 3 秒弹出提示条，倒计时结束自动跳过。</p>
+            <div class="hero-meta">
+              <span class="pill" :class="endpointReady ? 'ok' : 'warn'">
+                {{ endpointReady ? '对话端点已配置' : '对话端点未配置' }}
+              </span>
+              <span class="pill">{{ modeLabel }}</span>
+              <span class="pill">{{ embedUsesOwn ? '向量端点已单独配置' : '向量端点继承对话端点' }}</span>
+              <span class="pill">自动跳过置信度 ≥ 0.7</span>
             </div>
+          </div>
+          <div class="hero-stats">
+            <div class="stat">
+              <div class="stat-num">{{ overviewStats.skippedSegments }}<small> 段</small></div>
+              <div class="stat-label">今日跳过</div>
+            </div>
+            <div class="stat">
+              <div v-if="overviewStats.savedSeconds > 0" class="stat-num">
+                <template v-if="savedMinutes > 0">{{ savedMinutes }}<small> 分 </small></template>{{ savedSecondsRemainder }}<small> 秒</small>
+              </div>
+              <div v-else class="stat-num">—</div>
+              <div class="stat-label">省下时间</div>
+            </div>
+            <div class="stat">
+              <div class="stat-num">{{ overviewStats.blockedToday }}<small> 条</small></div>
+              <div class="stat-label">今日拦截</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 class="section-label">核心开关 <span>即时生效，无需保存</span></h2>
+        <div class="panel">
+          <label class="row switch-row" for="overview-ad-skip">
+            <span class="row-main switch-info">
+              <span class="row-title switch-name">AI 去广告</span>
+              <span class="row-desc switch-desc">识别视频里的恰饭 / 带货片段并自动跳过；popup 里的快开关只对当前页临时生效。</span>
+            </span>
+            <span class="row-side">
+              <span class="switch">
+                <input
+                  id="overview-ad-skip"
+                  :checked="form.adSkipEnabled"
+                  type="checkbox"
+                  aria-label="AI 去广告总开关"
+                  @change="toggleSetting('adSkipEnabled', ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="switch-track" aria-hidden="true" />
+                <span class="switch-knob" aria-hidden="true" />
+              </span>
+            </span>
+          </label>
+          <label class="row switch-row" for="overview-panel">
+            <span class="row-main switch-info">
+              <span class="row-title switch-name">AI 总结与提问面板</span>
+              <span class="row-desc switch-desc">在视频页右侧显示「总结 / 提问」面板。关闭后不再显示，视频页其余功能不受影响。</span>
+            </span>
+            <span class="row-side">
+              <span class="switch">
+                <input
+                  id="overview-panel"
+                  :checked="form.panelEnabled"
+                  type="checkbox"
+                  aria-label="AI 面板显示总开关"
+                  @change="toggleSetting('panelEnabled', ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="switch-track" aria-hidden="true" />
+                <span class="switch-knob" aria-hidden="true" />
+              </span>
+            </span>
+          </label>
+          <label class="row switch-row" for="overview-chapter">
+            <span class="row-main switch-info">
+              <span class="row-title switch-name">进度条章节标记</span>
+              <span class="row-desc switch-desc">官方看点免费上条；生成过总结的视频叠加 AI 分段时间线。零 token 开销。</span>
+            </span>
+            <span class="row-side">
+              <span class="switch">
+                <input
+                  id="overview-chapter"
+                  :checked="form.chapterMarksEnabled"
+                  type="checkbox"
+                  aria-label="进度条章节标记总开关"
+                  @change="toggleSetting('chapterMarksEnabled', ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="switch-track" aria-hidden="true" />
+                <span class="switch-knob" aria-hidden="true" />
+              </span>
+            </span>
+          </label>
+          <label class="row switch-row" for="overview-page-dark">
+            <span class="row-main switch-info">
+              <span class="row-title switch-name">页面深色跟随浏览器</span>
+              <span class="row-desc switch-desc">浏览器切深色时打开 B 站官方深色主题；只写官方开关位，不自绘配色。</span>
+            </span>
+            <span class="row-side">
+              <span class="switch">
+                <input
+                  id="overview-page-dark"
+                  :checked="pageDarkEnabled"
+                  type="checkbox"
+                  :disabled="pageDarkBusy"
+                  aria-label="页面深色跟随浏览器总开关"
+                  @change="onTogglePageDark"
+                />
+                <span class="switch-track" aria-hidden="true" />
+                <span class="switch-knob" aria-hidden="true" />
+              </span>
+            </span>
+          </label>
+        </div>
+        <div v-if="active === 'overview' && settingHint" class="feedback" :class="settingHint.kind" aria-live="polite">
+          <span class="badge" aria-hidden="true">{{ settingHint.kind === 'ok' ? '✓' : '✕' }}</span>
+          <span>{{ settingHint.text }}</span>
+        </div>
+
+        <div class="grid-2 overview-grid">
+          <div>
+            <h2 class="section-label">最近运行情况</h2>
+            <div class="panel pad">
+              <template v-if="recentRunSummary">
+                <div class="panel-title">去广告检测：最近 {{ recentRunSummary.total }} 次</div>
+                <p class="row-desc overview-run-desc">
+                  {{ recentRunSummary.modelCalls }} 次调用模型 · {{ recentRunSummary.cacheHits }} 次命中缓存 · {{ recentRunSummary.skipped }} 次无字幕/无信号跳过；{{ recentRunSummary.zeroAdModelCalls }} 次模型调用确认无广告。
+                </p>
+              </template>
+              <template v-else>
+                <div class="panel-title">还没有检测记录</div>
+                <p class="row-desc overview-run-desc">看完约 15 秒后会自动开始检测；无字幕或未配置端点时会跳过。失败与开销会出现在诊断里。</p>
+              </template>
+              <button type="button" class="ghost small" @click="openDiagnostics">查看诊断</button>
+            </div>
+          </div>
+          <div>
+            <h2 class="section-label">快捷入口</h2>
+            <div class="panel">
+              <button type="button" class="shortcut" @click="openPage('service')">
+                <span>
+                  <span class="shortcut-title">端点与配置方案</span>
+                  <span class="shortcut-desc">换模型、切换多套连接配置</span>
+                </span>
+                <span class="arrow" aria-hidden="true">›</span>
+              </button>
+              <button type="button" class="shortcut" @click="openCorpus">
+                <span>
+                  <span class="shortcut-title">广告词库</span>
+                  <span class="shortcut-desc">共收录 {{ builtinCorpusCount + userEntries.length }} 条 · 支持导出 Markdown</span>
+                </span>
+                <span class="arrow" aria-hidden="true">›</span>
+              </button>
+              <button type="button" class="shortcut" @click="openFilterTab">
+                <span>
+                  <span class="shortcut-title">视频过滤规则</span>
+                  <span class="shortcut-desc">今日拦截 {{ overviewStats.blockedToday }} 条 · 八维度规则</span>
+                </span>
+                <span class="arrow" aria-hidden="true">›</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 服务与方案 ================= -->
+      <section v-show="active === 'service'" class="page" aria-label="服务与方案">
+        <header class="page-head">
+          <div>
+            <h1>服务与方案</h1>
+            <p class="page-sub">配置 AI 端点与转发方式，或把多套连接存成命名方案一键切换。方案只含连接字段，不含功能开关。</p>
+          </div>
+          <span class="head-badge" :class="endpointReady ? 'ok' : 'warn'">
+            <span class="dot" aria-hidden="true"></span>{{ endpointReady ? '端点已配置' : '端点未配置' }}
+          </span>
+        </header>
+        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
+
+        <h2 class="section-label">
+          当前连接
+          <span>{{ creatingProfile ? '正在新建方案（草稿）' : '本页改动需点保存' }}</span>
+        </h2>
+        <section
+          class="panel pad chat-endpoint-card"
+          :class="{ 'is-draft': creatingProfile }"
+          aria-labelledby="chat-endpoint-title"
+        >
+          <h2 id="chat-endpoint-title" class="panel-title">对话端点（总结 / 提问）</h2>
+          <p class="panel-note">
+            总结 / 提问必须有对话端点；只配向量端点时去广告自动走「极速匹配」（纯检索定界，精度略低、零对话开销）。
+          </p>
+          <p v-if="!localEndpointsInUse" class="panel-note">
+            当前全部请求走服务器转发，这里的端点不会被使用；开启「服务器失败时回退」或关掉服务器开关即恢复直连。
+          </p>
+          <div class="form-grid">
             <div class="field">
-              <span class="field-label">服务商预设</span>
-              <select :value="chatPresetName" aria-label="服务商预设" @change="applyChatPreset">
+              <label for="chat-preset">服务商预设</label>
+              <select id="chat-preset" :value="chatPresetName" aria-label="服务商预设" @change="applyChatPreset">
                 <option value="custom">自定义（手动填写）</option>
                 <option v-for="preset in CHAT_PRESETS" :key="preset.name" :value="preset.name">
                   {{ preset.name }}
@@ -1361,8 +1772,8 @@ onMounted(loadFeedbackStats)
               </span>
             </div>
             <div class="field">
-              <span class="field-label">API 协议</span>
-              <select v-model="form.apiFormat" aria-label="API 协议">
+              <label for="chat-format">API 协议</label>
+              <select id="chat-format" v-model="form.apiFormat" aria-label="API 协议">
                 <option value="openai">OpenAI 兼容（chat/completions）</option>
                 <option value="anthropic">Anthropic Messages（messages）</option>
               </select>
@@ -1372,7 +1783,7 @@ onMounted(loadFeedbackStats)
                 都可以，两种拼法会自动尝试。只影响浏览器直连；服务器转发由服务端自身配置决定。
               </span>
             </div>
-            <label class="field">
+            <label class="field wide">
               <span class="field-label">Base URL</span>
               <input v-model.trim="form.apiUrl" type="url" placeholder="https://api.openai.com/v1" />
             </label>
@@ -1402,467 +1813,518 @@ onMounted(loadFeedbackStats)
               <span v-if="chatModelsHint" class="field-hint">{{ chatModelsHint }}</span>
             </div>
             <div class="field">
-              <button
-                type="button"
-                class="ghost"
-                :disabled="chatTest.running"
-                aria-label="测试对话端点"
-                @click="testChatInline"
-              >
-                {{ chatTest.running ? '测试中…' : '测试连接' }}
-              </button>
-              <div
-                v-if="chatTest.result"
-                class="feedback"
-                :class="chatTest.result.kind"
-                aria-live="polite"
-              >
-                <span class="badge" aria-hidden="true">
-                  {{ chatTest.result.kind === 'ok' ? '✓' : chatTest.result.kind === 'warn' ? '!' : '✕' }}
-                </span>
-                <span>{{ chatTest.result.text }}</span>
-              </div>
-            </div>
-          </section>
-          <section class="card" aria-labelledby="server-title">
-            <h2 id="server-title" class="card-title">服务器转发</h2>
-            <label class="switch-row">
-              <span class="switch-info">
-                <span class="switch-name">我有自己的服务器</span>
-                <span class="field-hint">
-                  开启后，AI 请求统一发到你的服务器，由服务端做检索与模型调用；关闭则由浏览器直连上方端点。
-                </span>
-              </span>
-              <span class="switch">
-                <input v-model="useServer" type="checkbox" aria-label="使用自己的服务器" />
-                <span class="switch-track" aria-hidden="true" />
-                <span class="switch-knob" aria-hidden="true" />
-              </span>
-            </label>
-
-            <template v-if="useServer">
-              <label class="field">
-                <span class="field-label">Server Base URL</span>
-                <input
-                  v-model.trim="form.serverBaseUrl"
-                  type="url"
-                  placeholder="https://your-service.example.com"
-                />
-              </label>
-              <label class="field">
-                <span class="field-label">Server Token</span>
-                <input
-                  v-model="form.serverToken"
-                  type="password"
-                  placeholder="可留空"
-                  autocomplete="off"
-                />
-                <span class="field-hint">非空时所有转发请求统一携带 Authorization: Bearer ⟨token⟩。</span>
-              </label>
-              <label class="switch-row">
-                <span class="switch-info">
-                  <span class="switch-name">服务器失败时回退浏览器直连</span>
-                  <span class="field-hint">
-                    服务器不可用时自动改用上方端点继续工作（需要上方端点也配好）。
-                    只在回答开始输出前回退：服务器连不上、鉴权或 HTTP 失败时会自动切到上方端点；
-                    回答一旦开始输出，中途失败就是终态——不会自动重试，也不会换源。
-                  </span>
-                </span>
-                <span class="switch">
-                  <input v-model="useFallback" type="checkbox" aria-label="服务器失败时回退直连" />
-                  <span class="switch-track" aria-hidden="true" />
-                  <span class="switch-knob" aria-hidden="true" />
-                </span>
-              </label>
-              <div class="field">
+              <span class="field-label">连通性</span>
+              <div class="input-row">
                 <button
                   type="button"
                   class="ghost"
-                  :disabled="serverTest.running"
-                  aria-label="测试服务器连接"
-                  @click="testServerInline"
+                  :disabled="chatTest.running"
+                  aria-label="测试对话端点"
+                  @click="testChatInline"
                 >
-                  {{ serverTest.running ? '测试中…' : '测试连接' }}
+                  {{ chatTest.running ? '测试中…' : '测试连接' }}
                 </button>
                 <div
-                  v-if="serverTest.result"
-                  class="feedback"
-                  :class="serverTest.result.kind"
+                  v-if="chatTest.result"
+                  class="feedback inline-feedback"
+                  :class="chatTest.result.kind"
                   aria-live="polite"
                 >
                   <span class="badge" aria-hidden="true">
-                    {{ serverTest.result.kind === 'ok' ? '✓' : serverTest.result.kind === 'warn' ? '!' : '✕' }}
+                    {{ chatTest.result.kind === 'ok' ? '✓' : chatTest.result.kind === 'warn' ? '!' : '✕' }}
                   </span>
-                  <span>{{ serverTest.result.text }}</span>
+                  <span>{{ chatTest.result.text }}</span>
                 </div>
               </div>
-            </template>
-          </section>
-          <section class="card" aria-labelledby="profiles-title">
-              <h2 id="profiles-title" class="card-title">配置方案</h2>
-              <p class="card-note">
-                每套连接配置（端点 / Key / 模型 / 协议 / 服务器）存成一个命名方案，一键换家；功能开关不属于方案。
-                在上方「对话端点」卡里点「新建方案」填表并存入；这里负责挑一个用。
-              </p>
-              <div class="profile-row">
-                <select v-model="selectedProfileId" aria-label="选择方案" :disabled="profiles.length === 0">
-                  <option value="" disabled>暂无方案，先在上方「新建方案」里存一个</option>
-                  <option v-for="profile in profiles" :key="profile.id" :value="profile.id">
-                    {{ profile.name }}
-                  </option>
-                </select>
-                <button type="button" class="ghost" :disabled="selectedProfileId === ''" @click="onApplyProfile">
-                  应用
-                </button>
-                <button type="button" class="ghost" :disabled="selectedProfileId === ''" @click="onDeleteProfile">
-                  删除
-                </button>
-              </div>
-              <div v-if="profileHint" class="feedback" :class="profileHint.kind" aria-live="polite">
-                <span class="badge" aria-hidden="true">
-                  {{ profileHint.kind === 'ok' ? '✓' : profileHint.kind === 'warn' ? '!' : '✕' }}
-                </span>
-                <span>{{ profileHint.text }}</span>
-              </div>
-            </section>
-
-      </section>
-
-      <section v-show="active === 'switches'" class="page" aria-label="总开关">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>总开关</h1>
-            <p class="content-sub">三个总开关控制所有页面；改完立即生效，无需保存。</p>
+            </div>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
-        </header>
+        </section>
 
-        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
-
-          <section class="card" aria-labelledby="features-title">
-            <h2 id="features-title" class="card-title">功能开关</h2>
-            <label class="switch-row">
-              <span class="switch-info">
-                <span class="switch-name">AI 去广告</span>
-                <span class="field-hint">
-                  识别并自动跳过恰饭段。首次使用请先在「连接」页配好端点；这里的总开关控制所有页（改完立即生效），popup 里的快开关只对当前页临时生效。
-                </span>
+        <h2 id="profiles-title" class="section-label">配置方案 <span>一键换一套端点</span></h2>
+        <section class="panel pad" aria-labelledby="profiles-title">
+          <p class="panel-note">
+            每套连接配置（端点 / Key / 模型 / 协议 / 服务器）存成一个命名方案，一键换家；功能开关不属于方案。
+            点「新建方案」清空上方对话端点表，填好后点底部「存为方案」；取消或保存后当前配置原样恢复。
+          </p>
+          <div class="profile-draft">
+            <div v-if="!creatingProfile" class="profile-draft-row">
+              <button type="button" class="ghost dashed" aria-label="新建方案" @click="startProfileDraft">
+                ＋ 新建方案
+              </button>
+              <span class="field-hint profile-draft-hint">
+                新建方案复用上方对话端点表：先进入草稿，填好后点「存为方案」；正在用的配置不受影响。
               </span>
-              <span class="switch">
-                <input
-                  :checked="form.adSkipEnabled"
-                  type="checkbox"
-                  aria-label="AI 去广告总开关"
-                  @change="toggleSetting('adSkipEnabled', ($event.target as HTMLInputElement).checked)"
-                />
-                <span class="switch-track" aria-hidden="true" />
-                <span class="switch-knob" aria-hidden="true" />
-              </span>
-            </label>
-            <label class="switch-row">
-              <span class="switch-info">
-                <span class="switch-name">AI 面板显示</span>
-                <span class="field-hint">
-                  在视频页右侧显示「总结 / 提问」面板（被动 UI，默认开启）。这里的总开关控制所有页（改完立即生效），popup 里的快开关只对当前页临时生效。
-                </span>
-              </span>
-              <span class="switch">
-                <input
-                  :checked="form.panelEnabled"
-                  type="checkbox"
-                  aria-label="AI 面板显示总开关"
-                  @change="toggleSetting('panelEnabled', ($event.target as HTMLInputElement).checked)"
-                />
-                <span class="switch-track" aria-hidden="true" />
-                <span class="switch-knob" aria-hidden="true" />
-              </span>
-            </label>
-            <label class="switch-row">
-              <span class="switch-info">
-                <span class="switch-name">进度条章节标记</span>
-                <span class="field-hint">
-                  在进度条上显示可点击的章节刻度：B 站官方看点免费提供；生成过总结的视频再叠加
-                  AI 分段时间线（按视频缓存，刷新不丢）。点击刻度直达章节，零 token 开销。
-                </span>
-              </span>
-              <span class="switch">
-                <input
-                  :checked="form.chapterMarksEnabled"
-                  type="checkbox"
-                  aria-label="进度条章节标记总开关"
-                  @change="toggleSetting('chapterMarksEnabled', ($event.target as HTMLInputElement).checked)"
-                />
-                <span class="switch-track" aria-hidden="true" />
-                <span class="switch-knob" aria-hidden="true" />
-              </span>
-            </label>
-          </section>
-          <div v-if="settingHint" class="feedback" :class="settingHint.kind" aria-live="polite">
-            <span class="badge" aria-hidden="true">{{ settingHint.kind === 'ok' ? '✓' : '✕' }}</span>
-            <span>{{ settingHint.text }}</span>
+            </div>
+            <div v-else class="profile-draft-row">
+              <label class="field profile-name-field">
+                <span class="field-label">方案名称</span>
+                <input v-model="profileName" type="text" aria-label="方案名称" placeholder="例如：公司网关" />
+              </label>
+              <button type="button" class="ghost" aria-label="取消新建方案" @click="cancelProfileDraft">
+                取消
+              </button>
+            </div>
+            <p v-if="creatingProfile" class="field-hint">
+              正在新建方案：上方对话端点表已清空，填完点下方「存为方案」。向量端点 / 运行模式 / 服务器可在「高级」里修改（属于本方案草稿）；去广告专用端点不属于方案。
+            </p>
+            <p v-if="creatingProfile && overwritesExisting" class="field-hint profile-warn">
+              已有同名方案，存下来会覆盖它。
+            </p>
           </div>
-      </section>
-
-      <section v-show="active === 'detect'" class="page" aria-label="去广告识别">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>去广告识别</h1>
-            <p class="content-sub">可选细节：给高频的去广告任务指定更便宜的模型，或把向量端点拆到另一家服务商；留空即继承连接页的端点。</p>
+          <div class="profile-row">
+            <select v-model="selectedProfileId" aria-label="选择方案" :disabled="profiles.length === 0">
+              <option value="" disabled>暂无方案，先点「新建方案」存一个</option>
+              <option v-for="profile in profiles" :key="profile.id" :value="profile.id">
+                {{ profile.name }}
+              </option>
+            </select>
+            <button type="button" class="ghost" :disabled="selectedProfileId === ''" @click="onApplyProfile">
+              应用
+            </button>
+            <button type="button" class="ghost danger" :disabled="selectedProfileId === ''" @click="onDeleteProfile">
+              删除
+            </button>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
-        </header>
+        </section>
 
-        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
-
-          <section class="card" aria-labelledby="advanced-title">
-            <h2 id="advanced-title" class="card-title">向量端点与去广告端点</h2>
+        <h2 class="section-label">高级 <span>默认继承，通常不用展开</span></h2>
+        <section class="panel" aria-label="高级端点与转发">
+          <div class="acc">
             <button
               type="button"
-              class="ghost"
+              class="acc-head"
               :aria-expanded="advancedOpen ? 'true' : 'false'"
               aria-controls="advanced-embed"
               @click="advancedOpen = !advancedOpen"
             >
-              {{ advancedOpen ? '收起向量端点' : '向量端点（语义分段检索）' }}
+              <span class="acc-main">
+                <span class="acc-title">{{ advancedOpen ? '收起向量端点' : '向量端点' }}</span>
+                <span class="acc-desc">语义分段检索用的 /embeddings 服务；留空继承对话端点</span>
+              </span>
+              <span class="chev" aria-hidden="true">›</span>
             </button>
-            <p class="card-note">
-              三项全留空即继承上方对话端点——多数人不需要展开。只有对话与向量走不同服务商时才拆。
-              向量端点只需要 embed（/embeddings）；rerank 用不上，无需配置。
-              <template v-if="form.apiFormat === 'anthropic'">
-                注意：Anthropic 协议没有向量接口——对话走 Anthropic 时，这里必须单独配一个 OpenAI
-                兼容的向量服务（如硅基流动的 bge-m3），否则去广告识别退化为纯词表检索。
-              </template>
-            </p>
-            <div v-show="advancedOpen" id="advanced-embed">
-              <label class="field">
-                <span class="field-label">Base URL</span>
-                <input
-                  v-model.trim="form.embedBaseUrl"
-                  type="url"
-                  placeholder="留空则继承对话端点"
-                  :class="{ inheriting: embedBaseInherits }"
-                />
-                <span v-if="embedBaseInherits" class="field-hint">{{ embedBaseHint }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">API Key</span>
-                <input
-                  v-model="form.embedKey"
-                  type="password"
-                  placeholder="留空则继承对话端点"
-                  :class="{ inheriting: embedKeyInherits }"
-                  autocomplete="off"
-                />
-                <span v-if="embedKeyInherits" class="field-hint">{{ embedKeyHint }}</span>
-              </label>
-              <div class="field">
-                <span class="field-label">嵌入模型</span>
-                <div class="combo-row">
-                  <ModelCombo
-                    v-model="form.embedModel"
-                    :options="embedModelOptions"
-                    :loading="embedModelsLoading"
+            <div v-show="advancedOpen" id="advanced-embed" class="acc-body">
+              <p class="panel-note">
+                三项全留空即继承上方对话端点——多数人不需要展开。只有对话与向量走不同服务商时才拆。
+                向量端点只需要 embed（/embeddings）；rerank 用不上，无需配置。
+                <template v-if="form.apiFormat === 'anthropic'">
+                  注意：Anthropic 协议没有向量接口——对话走 Anthropic 时，这里必须单独配一个 OpenAI
+                  兼容的向量服务（如硅基流动的 bge-m3），否则去广告识别退化为纯词表检索。
+                </template>
+              </p>
+              <div class="form-grid">
+                <label class="field">
+                  <span class="field-label">Base URL</span>
+                  <input
+                    v-model.trim="form.embedBaseUrl"
+                    type="url"
                     placeholder="留空则继承对话端点"
-                    label="嵌入模型"
+                    :class="{ inheriting: embedBaseInherits }"
                   />
-                  <button
-                    type="button"
-                    class="ghost"
-                    :disabled="embedModelsLoading"
-                    @click="fetchEmbedModels"
-                  >
-                    {{ embedModelsLoading ? '拉取中…' : '拉取模型' }}
-                  </button>
-                </div>
-                <span v-if="embedModelInherits && !embedModelsHint" class="field-hint">
-                  {{ embedModelHint }}
-                </span>
-                <span v-if="embedModelsHint" class="field-hint">{{ embedModelsHint }}</span>
-              </div>
-              <div class="field">
-                <button
-                  type="button"
-                  class="ghost"
-                  :disabled="embedTest.running"
-                  aria-label="测试向量端点"
-                  @click="testEmbedInline"
-                >
-                  {{ embedTest.running ? '测试中…' : '测试连接' }}
-                </button>
-                <div
-                  v-if="embedTest.result"
-                  class="feedback"
-                  :class="embedTest.result.kind"
-                  aria-live="polite"
-                >
-                  <span class="badge" aria-hidden="true">
-                    {{ embedTest.result.kind === 'ok' ? '✓' : embedTest.result.kind === 'warn' ? '!' : '✕' }}
+                  <span v-if="embedBaseInherits" class="field-hint">{{ embedBaseHint }}</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">API Key</span>
+                  <input
+                    v-model="form.embedKey"
+                    type="password"
+                    placeholder="留空则继承对话端点"
+                    :class="{ inheriting: embedKeyInherits }"
+                    autocomplete="off"
+                  />
+                  <span v-if="embedKeyInherits" class="field-hint">{{ embedKeyHint }}</span>
+                </label>
+                <div class="field">
+                  <span class="field-label">嵌入模型</span>
+                  <div class="combo-row">
+                    <ModelCombo
+                      v-model="form.embedModel"
+                      :options="embedModelOptions"
+                      :loading="embedModelsLoading"
+                      placeholder="留空则继承对话端点"
+                      label="嵌入模型"
+                    />
+                    <button
+                      type="button"
+                      class="ghost"
+                      :disabled="embedModelsLoading"
+                      @click="fetchEmbedModels"
+                    >
+                      {{ embedModelsLoading ? '拉取中…' : '拉取模型' }}
+                    </button>
+                  </div>
+                  <span v-if="embedModelInherits && !embedModelsHint" class="field-hint">
+                    {{ embedModelHint }}
                   </span>
-                  <span>{{ embedTest.result.text }}</span>
+                  <span v-if="embedModelsHint" class="field-hint">{{ embedModelsHint }}</span>
+                </div>
+                <div class="field">
+                  <span class="field-label">连通性</span>
+                  <div class="input-row">
+                    <button
+                      type="button"
+                      class="ghost"
+                      :disabled="embedTest.running"
+                      aria-label="测试向量端点"
+                      @click="testEmbedInline"
+                    >
+                      {{ embedTest.running ? '测试中…' : '测试连接' }}
+                    </button>
+                    <div
+                      v-if="embedTest.result"
+                      class="feedback inline-feedback"
+                      :class="embedTest.result.kind"
+                      aria-live="polite"
+                    >
+                      <span class="badge" aria-hidden="true">
+                        {{ embedTest.result.kind === 'ok' ? '✓' : embedTest.result.kind === 'warn' ? '!' : '✕' }}
+                      </span>
+                      <span>{{ embedTest.result.text }}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
+          </div>
 
+          <div class="acc">
             <button
               type="button"
-              class="ghost"
+              class="acc-head"
               :aria-expanded="detectOpen ? 'true' : 'false'"
               aria-controls="advanced-detect"
               @click="detectOpen = !detectOpen"
             >
-              {{ detectOpen ? '收起去广告端点' : '去广告端点（可选 · 省 token）' }}
+              <span class="acc-main">
+                <span class="acc-title">{{ detectOpen ? '收起去广告端点' : '去广告专用端点' }}</span>
+                <span class="acc-desc">给高频去广告任务指定更便宜的模型；留空继承对话端点</span>
+              </span>
+              <span class="chev" aria-hidden="true">›</span>
             </button>
-            <p class="card-note">
-              留空即继承对话端点。广告定界是约束很强的结构化任务，flash 档的便宜模型就够用——
-              高频的去广告走这里，总结/提问仍走对话端点，token 成本能降一个量级。
-              另有免 token 通道：词表与弹幕双源强一致时直接出结果，不调模型。
-            </p>
-            <div v-show="detectOpen" id="advanced-detect">
-              <label class="field">
-                <span class="field-label">Base URL</span>
-                <input
-                  v-model.trim="form.detectApiUrl"
-                  type="url"
-                  placeholder="留空则继承对话端点"
-                  :class="{ inheriting: detectBaseInherits }"
-                />
-                <span v-if="detectBaseInherits" class="field-hint">{{ detectBaseHint }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">API Key</span>
-                <input
-                  v-model="form.detectApiKey"
-                  type="password"
-                  placeholder="留空则继承对话端点"
-                  :class="{ inheriting: detectKeyInherits }"
-                  autocomplete="off"
-                />
-                <span v-if="detectKeyInherits" class="field-hint">{{ detectKeyHint }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">模型</span>
-                <input
-                  v-model.trim="form.detectModel"
-                  placeholder="留空则继承对话端点"
-                  :class="{ inheriting: detectModelInherits }"
-                />
-                <span v-if="detectModelInherits" class="field-hint">{{ detectModelHint }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">协议</span>
-                <select v-model="form.detectApiFormat">
-                  <option value="inherit">继承对话端点的协议</option>
-                  <option value="openai">OpenAI 兼容</option>
-                  <option value="anthropic">Anthropic Messages</option>
-                </select>
-              </label>
-              <div class="field">
-                <button
-                  type="button"
-                  class="ghost"
-                  :disabled="detectTest.running"
-                  aria-label="测试去广告端点"
-                  @click="testDetectInline"
-                >
-                  {{ detectTest.running ? '测试中…' : '测试连接' }}
-                </button>
-                <div
-                  v-if="detectTest.result"
-                  class="feedback"
-                  :class="detectTest.result.kind"
-                  aria-live="polite"
-                >
-                  <span class="badge" aria-hidden="true">
-                    {{ detectTest.result.kind === 'ok' ? '✓' : detectTest.result.kind === 'warn' ? '!' : '✕' }}
-                  </span>
-                  <span>{{ detectTest.result.text }}</span>
+            <div v-show="detectOpen" id="advanced-detect" class="acc-body">
+              <p class="panel-note">
+                留空即继承对话端点。广告定界是约束很强的结构化任务，flash 档的便宜模型就够用——
+                高频的去广告走这里，总结/提问仍走对话端点，token 成本能降一个量级。
+                另有免 token 通道：词表与弹幕双源强一致时直接出结果，不调模型。
+              </p>
+              <div class="form-grid">
+                <label class="field">
+                  <span class="field-label">Base URL</span>
+                  <input
+                    v-model.trim="form.detectApiUrl"
+                    type="url"
+                    placeholder="留空则继承对话端点"
+                    :class="{ inheriting: detectBaseInherits }"
+                  />
+                  <span v-if="detectBaseInherits" class="field-hint">{{ detectBaseHint }}</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">API Key</span>
+                  <input
+                    v-model="form.detectApiKey"
+                    type="password"
+                    placeholder="留空则继承对话端点"
+                    :class="{ inheriting: detectKeyInherits }"
+                    autocomplete="off"
+                  />
+                  <span v-if="detectKeyInherits" class="field-hint">{{ detectKeyHint }}</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">模型</span>
+                  <input
+                    v-model.trim="form.detectModel"
+                    placeholder="留空则继承对话端点"
+                    :class="{ inheriting: detectModelInherits }"
+                  />
+                  <span v-if="detectModelInherits" class="field-hint">{{ detectModelHint }}</span>
+                </label>
+                <label class="field">
+                  <span class="field-label">协议</span>
+                  <select v-model="form.detectApiFormat">
+                    <option value="inherit">继承对话端点的协议</option>
+                    <option value="openai">OpenAI 兼容</option>
+                    <option value="anthropic">Anthropic Messages</option>
+                  </select>
+                </label>
+                <div class="field">
+                  <span class="field-label">连通性</span>
+                  <div class="input-row">
+                    <button
+                      type="button"
+                      class="ghost"
+                      :disabled="detectTest.running"
+                      aria-label="测试去广告端点"
+                      @click="testDetectInline"
+                    >
+                      {{ detectTest.running ? '测试中…' : '测试连接' }}
+                    </button>
+                    <div
+                      v-if="detectTest.result"
+                      class="feedback inline-feedback"
+                      :class="detectTest.result.kind"
+                      aria-live="polite"
+                    >
+                      <span class="badge" aria-hidden="true">
+                        {{ detectTest.result.kind === 'ok' ? '✓' : detectTest.result.kind === 'warn' ? '!' : '✕' }}
+                      </span>
+                      <span>{{ detectTest.result.text }}</span>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
-          </section>
+          </div>
+
+          <div class="acc">
+            <button
+              type="button"
+              class="acc-head"
+              :aria-expanded="serverOpen ? 'true' : 'false'"
+              aria-controls="advanced-server"
+              @click="serverOpen = !serverOpen"
+            >
+              <span class="acc-main">
+                <span class="acc-title">{{ serverOpen ? '收起服务器转发' : '服务器转发' }}</span>
+                <span class="acc-desc">
+                  {{ useServer ? `当前开启（${modeLabel}）` : '当前关闭（浏览器直连）；开启后可由自建服务端代取模型请求' }}
+                </span>
+              </span>
+              <span class="chev" aria-hidden="true">›</span>
+            </button>
+            <div v-show="serverOpen" id="advanced-server" class="acc-body">
+              <p class="panel-note">
+                开启后，AI 请求统一发到你的服务器，由服务端做检索与模型调用；关闭则由浏览器直连上方端点。
+              </p>
+              <label class="switch-row row switch-row-plain">
+                <span class="row-main switch-info">
+                  <span class="row-title switch-name">我有自己的服务器</span>
+                  <span class="row-desc switch-desc">
+                    开启后，AI 请求统一发到你的服务器，由服务端做检索与模型调用；关闭则由浏览器直连上方端点。
+                  </span>
+                </span>
+                <span class="row-side">
+                  <span class="switch">
+                    <input v-model="useServer" type="checkbox" aria-label="使用自己的服务器" />
+                    <span class="switch-track" aria-hidden="true" />
+                    <span class="switch-knob" aria-hidden="true" />
+                  </span>
+                </span>
+              </label>
+              <div v-if="useServer" class="form-grid acc-form">
+                <label class="field">
+                  <span class="field-label">Server Base URL</span>
+                  <input
+                    v-model.trim="form.serverBaseUrl"
+                    type="url"
+                    placeholder="https://your-service.example.com"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">Server Token</span>
+                  <input
+                    v-model="form.serverToken"
+                    type="password"
+                    placeholder="可留空"
+                    autocomplete="off"
+                  />
+                  <span class="field-hint">非空时所有转发请求统一携带 Authorization: Bearer ⟨token⟩。</span>
+                </label>
+                <label class="switch-row row switch-row-plain wide">
+                  <span class="row-main switch-info">
+                    <span class="row-title switch-name">服务器失败时回退浏览器直连</span>
+                    <span class="row-desc switch-desc">
+                      服务器不可用时自动改用上方端点继续工作（需要上方端点也配好）。
+                      只在回答开始输出前回退：服务器连不上、鉴权或 HTTP 失败时会自动切到上方端点；
+                      回答一旦开始输出，中途失败就是终态——不会自动重试，也不会换源。
+                    </span>
+                  </span>
+                  <span class="row-side">
+                    <span class="switch">
+                      <input v-model="useFallback" type="checkbox" aria-label="服务器失败时回退直连" />
+                      <span class="switch-track" aria-hidden="true" />
+                      <span class="switch-knob" aria-hidden="true" />
+                    </span>
+                  </span>
+                </label>
+                <div class="field wide">
+                  <span class="field-label">连通性</span>
+                  <div class="input-row">
+                    <button
+                      type="button"
+                      class="ghost"
+                      :disabled="serverTest.running"
+                      aria-label="测试服务器连接"
+                      @click="testServerInline"
+                    >
+                      {{ serverTest.running ? '测试中…' : '测试连接' }}
+                    </button>
+                    <div
+                      v-if="serverTest.result"
+                      class="feedback inline-feedback"
+                      :class="serverTest.result.kind"
+                      aria-live="polite"
+                    >
+                      <span class="badge" aria-hidden="true">
+                        {{ serverTest.result.kind === 'ok' ? '✓' : serverTest.result.kind === 'warn' ? '!' : '✕' }}
+                      </span>
+                      <span>{{ serverTest.result.text }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="actions">
+          <button v-if="!creatingProfile" type="button" class="primary" @click="save">保存设置</button>
+          <button v-else type="button" class="primary" aria-label="存为方案" @click="saveProfileAsDraft">
+            存为方案
+          </button>
+          <span v-if="saveHint" class="field-hint" aria-live="polite">{{ saveHint }}</span>
+          <div
+            v-if="actionsFeedback"
+            class="feedback"
+            :class="actionsFeedback.kind"
+            aria-live="polite"
+          >
+            <span class="badge" aria-hidden="true">
+              {{ actionsFeedback.kind === 'ok' ? '✓' : actionsFeedback.kind === 'warn' ? '!' : '✕' }}
+            </span>
+            <span>{{ actionsFeedback.text }}</span>
+          </div>
+          <span class="actions-note">
+            {{ creatingProfile ? '新建方案模式：点「存为方案」只存方案，不改正在用的配置' : '本页改动需点「保存设置」；其它页的开关都是即时生效的' }}
+          </span>
+        </div>
       </section>
 
-      <div
-        v-show="active === 'connect' || active === 'detect'"
-        class="actions"
-      >
-        <button v-if="!creatingProfile" type="button" class="primary" @click="save">保存设置</button>
-        <button v-else type="button" class="primary" aria-label="存为方案" @click="saveProfileAsDraft">
-          存为方案
-        </button>
-        <span v-if="saveHint" class="field-hint" aria-live="polite">{{ saveHint }}</span>
-        <div
-          v-if="actionsFeedback"
-          class="feedback"
-          :class="actionsFeedback.kind"
-          aria-live="polite"
-        >
-          <span class="badge" aria-hidden="true">
-            {{ actionsFeedback.kind === 'ok' ? '✓' : actionsFeedback.kind === 'warn' ? '!' : '✕' }}
-          </span>
-          <span>{{ actionsFeedback.text }}</span>
-        </div>
-        <span class="actions-note">
-          {{ creatingProfile ? '新建方案模式：点「存为方案」只存方案，不改正在用的配置' : '本页改动需点「保存设置」；其它页的开关都是即时生效的' }}
-        </span>
-      </div>
-
-      <section v-show="active === 'corpus'" class="page" aria-label="广告词库">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>广告词库</h1>
-            <p class="content-sub">内置词库随版本更新；漏检时在这里补一条，保存即生效。</p>
+      <!-- ================= AI 功能 ================= -->
+      <section v-show="active === 'aifeature'" class="page" aria-label="AI 功能">
+        <header class="page-head">
+          <div>
+            <h1>AI 功能</h1>
+            <p class="page-sub">控制 AI 去广告、总结与提问面板的行为；端点配置在「服务与方案」。</p>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
         </header>
+        <div class="tabs" role="tablist" aria-label="AI 功能分组">
+          <button
+            v-for="tab in AI_TABS"
+            :key="tab.key"
+            type="button"
+            class="tab"
+            :class="{ active: aiTab === tab.key }"
+            role="tab"
+            :id="`aifeature-tab-${tab.key}`"
+            :aria-selected="aiTab === tab.key ? 'true' : 'false'"
+            :aria-controls="`aifeature-panel-${tab.key}`"
+            :tabindex="aiTab === tab.key ? 0 : -1"
+            @click="aiTab = tab.key"
+            @keydown="onAiTabKeydown"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
 
-        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
+        <div
+          role="tabpanel"
+          id="aifeature-panel-ad"
+          aria-labelledby="aifeature-tab-ad"
+          v-show="aiTab === 'ad'"
+        >
+          <div class="panel">
+            <label class="row switch-row" for="aifeature-ad-skip">
+              <span class="row-main switch-info">
+                <span class="row-title switch-name">AI 去广告</span>
+                <span class="row-desc switch-desc">
+                  进入恰饭段前 3 秒弹出提示条，倒计时结束自动跳过；识别为误判可一键纠正并永久记住。
+                </span>
+              </span>
+              <span class="row-side">
+                <span class="switch">
+                  <input
+                    id="aifeature-ad-skip"
+                    :checked="form.adSkipEnabled"
+                    type="checkbox"
+                    aria-label="AI 去广告开关"
+                    @change="toggleSetting('adSkipEnabled', ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="switch-track" aria-hidden="true" />
+                  <span class="switch-knob" aria-hidden="true" />
+                </span>
+              </span>
+            </label>
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">检测链路</div>
+                <div class="row-desc">
+                  字幕切 30 秒窗口，词表 / 向量 / 弹幕三路召回后交给模型定界；置信度 ≥ 0.7 才自动跳过。
+                  无字幕视频静默跳过，不显示未定界结果。
+                </div>
+                <div class="chips">
+                  <span class="pill">模型：{{ form.detectModel.trim() === '' ? '继承对话端点' : form.detectModel.trim() }}</span>
+                  <span class="pill">向量：{{ form.embedModel.trim() === '' ? '继承对话端点' : form.embedModel.trim() }}</span>
+                  <span class="pill">双源一致免调用</span>
+                </div>
+              </div>
+              <div class="row-side">
+                <button type="button" class="ghost small" @click="openDetectEndpoints">管理端点</button>
+              </div>
+            </div>
+          </div>
+        </div>
 
-          <section class="card" aria-labelledby="corpus-title">
-            <h2 id="corpus-title" class="card-title">广告词库</h2>
-            <p class="card-note">
+        <div
+          role="tabpanel"
+          id="aifeature-panel-panel"
+          aria-labelledby="aifeature-tab-panel"
+          v-show="aiTab === 'panel'"
+        >
+          <div class="panel">
+            <label class="row switch-row" for="aifeature-panel-switch">
+              <span class="row-main switch-info">
+                <span class="row-title switch-name">AI 总结与提问面板</span>
+                <span class="row-desc switch-desc">
+                  视频页右侧常驻；总结结果按视频缓存 100 条，提问会复用已有总结与视频资料，带时间码溯源。
+                </span>
+              </span>
+              <span class="row-side">
+                <span class="switch">
+                  <input
+                    id="aifeature-panel-switch"
+                    :checked="form.panelEnabled"
+                    type="checkbox"
+                    aria-label="AI 面板显示开关"
+                    @change="toggleSetting('panelEnabled', ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="switch-track" aria-hidden="true" />
+                  <span class="switch-knob" aria-hidden="true" />
+                </span>
+              </span>
+            </label>
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title">模型与协议</div>
+                <div class="row-desc">
+                  总结与提问走对话端点。当前：{{ form.apiFormat === 'anthropic' ? 'Anthropic Messages' : 'OpenAI 兼容' }} · {{ form.model || '未配置' }}。
+                </div>
+              </div>
+              <div class="row-side">
+                <button type="button" class="ghost small" @click="openPage('service')">去服务与方案</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          role="tabpanel"
+          id="aifeature-panel-corpus"
+          aria-labelledby="aifeature-tab-corpus"
+          v-show="aiTab === 'corpus'"
+        >
+          <div class="panel pad corpus-card">
+            <h2 id="corpus-title" class="panel-title">广告词库</h2>
+            <p class="panel-note">
               内置 {{ builtinCorpusCount }} 条（随版本更新，不可改）+ 你补录的
               {{ userEntries.length }} 条。
               <template v-if="corpusTakesEffect">
@@ -1926,7 +2388,6 @@ onMounted(loadFeedbackStats)
               </button>
             </div>
 
-            <!-- 按 BV 号 + 时间点提取候选词：与面板漏检补录同源口径，勾选确认才入库。 -->
             <div class="corpus-lookup">
               <div class="corpus-actions">
                 <button
@@ -2061,61 +2522,87 @@ onMounted(loadFeedbackStats)
               </span>
               <span>{{ corpusHint.text }}</span>
             </div>
-          </section>
+          </div>
+        </div>
+        <div v-if="active === 'aifeature' && settingHint" class="feedback" :class="settingHint.kind" aria-live="polite">
+          <span class="badge" aria-hidden="true">{{ settingHint.kind === 'ok' ? '✓' : '✕' }}</span>
+          <span>{{ settingHint.text }}</span>
+        </div>
       </section>
 
-      <section v-show="active === 'backup'" class="page" aria-label="备份">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>配置方案与备份</h1>
-            <p class="content-sub">整套配置（端点 / 规则 / 词库 / 纠错）导出成一份文件：换浏览器、重装、多设备同步都用得上。</p>
+      <!-- ================= 视频体验 ================= -->
+      <section v-show="active === 'video'" class="page" aria-label="视频体验">
+        <header class="page-head">
+          <div>
+            <h1>视频体验</h1>
+            <p class="page-sub">整理推荐流与视频页的本地增强；这些功能全部零 token、开关即时生效。</p>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
         </header>
+        <FeaturesSection :group-id="videoTab" @update:groupId="videoTab = $event" />
+      </section>
 
-        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
+      <!-- ================= 备份与诊断 ================= -->
+      <section v-show="active === 'maintain'" class="page" aria-label="备份与诊断">
+        <header class="page-head">
+          <div>
+            <h1>备份与诊断</h1>
+            <p class="page-sub">带走整套配置，或查看最近的失败记录与检测开销。诊断日志不含任何密钥。</p>
+          </div>
+        </header>
+        <div class="tabs" role="tablist" aria-label="维护分组">
+          <button
+            v-for="tab in MAINTAIN_TABS"
+            :key="tab.key"
+            type="button"
+            class="tab"
+            :class="{ active: maintainTab === tab.key }"
+            role="tab"
+            :id="`maintain-tab-${tab.key}`"
+            :aria-selected="maintainTab === tab.key ? 'true' : 'false'"
+            :aria-controls="`maintain-panel-${tab.key}`"
+            :tabindex="maintainTab === tab.key ? 0 : -1"
+            @click="maintainTab = tab.key"
+            @keydown="onMaintainTabKeydown"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
 
-  
-          <section class="card" aria-labelledby="backup-title">
-            <h2 id="backup-title" class="card-title">配置备份（导出 / 导入）</h2>
-            <p class="card-note">
+        <div
+          role="tabpanel"
+          id="maintain-panel-backup"
+          aria-labelledby="maintain-tab-backup"
+          v-show="maintainTab === 'backup'"
+        >
+          <div class="panel pad">
+            <h2 id="backup-title" class="panel-title">配置备份（导出 / 导入）</h2>
+            <p class="panel-note">
               一键带走：AI 端点与配置方案、功能开关与筛选规则、补录的广告词库。广告误判反馈只存本机、不随备份迁移。
               换浏览器、重装、多设备同步都用得上。默认<b>不含密钥</b>（导入时保留本机已有的
               Key），可放心共享；要连密钥一起搬再勾选下方选项。
             </p>
-            <label class="switch-row">
-              <span class="switch-info">
-                <span class="switch-name">导出时包含密钥</span>
-                <span class="field-hint">
+            <label class="row switch-row backup-secret-row" for="backup-include-secrets">
+              <span class="row-main switch-info">
+                <span class="row-title switch-name">导出时包含密钥</span>
+                <span class="row-desc switch-desc">
                   勾选后 API Key / Server Token 会以<b>明文</b>写入备份文件，请只在自己的设备间传递。
                 </span>
               </span>
-              <span class="switch">
-                <input
-                  v-model="backupIncludeSecrets"
-                  type="checkbox"
-                  aria-label="导出时包含密钥"
-                />
-                <span class="switch-track" aria-hidden="true" />
-                <span class="switch-knob" aria-hidden="true" />
+              <span class="row-side">
+                <span class="switch">
+                  <input
+                    id="backup-include-secrets"
+                    v-model="backupIncludeSecrets"
+                    type="checkbox"
+                    aria-label="导出时包含密钥"
+                  />
+                  <span class="switch-track" aria-hidden="true" />
+                  <span class="switch-knob" aria-hidden="true" />
+                </span>
               </span>
             </label>
-            <div class="corpus-actions">
-              <button type="button" class="ghost" :disabled="backupBusy" @click="onExportBackup">
+            <div class="corpus-actions backup-actions">
+              <button type="button" class="primary" :disabled="backupBusy" @click="onExportBackup">
                 {{ backupBusy ? '处理中…' : '导出备份' }}
               </button>
               <button type="button" class="ghost" :disabled="backupBusy" @click="onImportBackup">
@@ -2133,7 +2620,7 @@ onMounted(loadFeedbackStats)
             </div>
             <textarea
               v-model="backupText"
-              class="corpus-patch"
+              class="corpus-patch backup-text"
               rows="6"
               placeholder="导出后在此显示备份内容（可直接复制保存）；导入时把备份粘贴到这里再点「导入备份」"
               aria-label="备份内容"
@@ -2144,37 +2631,27 @@ onMounted(loadFeedbackStats)
               </span>
               <span>{{ backupHint.text }}</span>
             </div>
-          </section>
-      </section>
-
-      <section v-show="active === 'diagnostics'" class="page" aria-label="诊断">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>诊断</h1>
-            <p class="content-sub">失败记录与每次检测的 token 开销；展开即刷新，不含任何密钥。</p>
           </div>
-          <ul class="status-chips" aria-label="当前配置状态">
-            <li class="status-chip" :class="endpointReady ? 'ok' : 'warn'">
-              {{ endpointReady ? '端点已配置' : '端点未配置' }}
-            </li>
-            <li class="status-chip">{{ modeLabel }}</li>
-            <li class="status-chip" :class="form.adSkipEnabled ? 'on' : ''">
-              去广告 {{ form.adSkipEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.panelEnabled ? 'on' : ''">
-              面板 {{ form.panelEnabled ? '开' : '关' }}
-            </li>
-            <li class="status-chip" :class="form.chapterMarksEnabled ? 'on' : ''">
-              章节标记 {{ form.chapterMarksEnabled ? '开' : '关' }}
-            </li>
-          </ul>
-        </header>
+        </div>
 
-        <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
-
-          <section class="card" aria-labelledby="diag-log-title">
-            <h2 id="diag-log-title" class="card-title">诊断控制台</h2>
-            <p class="card-note">
+        <div
+          role="tabpanel"
+          id="maintain-panel-diag"
+          aria-labelledby="maintain-tab-diag"
+          v-show="maintainTab === 'diag'"
+        >
+          <div v-if="recentRunSummary || failures.length > 0" class="mini-stats">
+            <span v-if="recentRunSummary" class="pill">
+              最近 {{ recentRunSummary.total }} 次检测：{{ recentRunSummary.modelCalls }} 次模型 / {{ recentRunSummary.cacheHits }} 次缓存 / {{ recentRunSummary.skipped }} 次无字幕/无信号
+            </span>
+            <span v-if="recentRunSummary && recentRunSummary.zeroAdModelCalls > 0" class="pill">
+              {{ recentRunSummary.zeroAdModelCalls }} 次模型调用确认无广告
+            </span>
+            <span class="pill" :class="{ warn: failures.length > 0 }">失败记录 {{ failures.length }}/20 条</span>
+          </div>
+          <div class="panel pad">
+            <h2 id="diag-log-title" class="panel-title">诊断控制台</h2>
+            <p class="panel-note">
               AI 失败的终端视图（最近 {{ failures.length }}/20 条：总结 / 提问 / 去广告 / 连通测试 / 模型列表），
               含模型原始响应摘录；下方「去广告开销」逐次记录检测走了哪条路、花了多少 token。
               点开即刷新、展开期间每 5 秒自动刷新；点击终端本体也可手动刷新。不含任何密钥。
@@ -2194,7 +2671,7 @@ onMounted(loadFeedbackStats)
                 :disabled="failures.length === 0"
                 @click="onClearFailures"
               >
-                清空
+                清空失败记录
               </button>
             </div>
             <div v-show="consoleOpen" class="bh-terminal" role="log" @click="loadFailures">
@@ -2235,12 +2712,19 @@ onMounted(loadFeedbackStats)
                 </template>
               </div>
             </div>
-          </section>
+          </div>
+        </div>
 
+        <div
+          role="tabpanel"
+          id="maintain-panel-feedback"
+          aria-labelledby="maintain-tab-feedback"
+          v-show="maintainTab === 'feedback'"
+        >
           <!-- 误判纠错统计：只读投影本机 ad-feedback，清空只删反馈键；不进配置备份。 -->
-          <section class="card feedback-stats-card" aria-labelledby="feedback-stats-title">
-            <h2 id="feedback-stats-title" class="card-title">误判纠错统计（只读）</h2>
-            <p class="card-note">
+          <div class="panel pad feedback-stats-card">
+            <h2 id="feedback-stats-title" class="panel-title">误判纠错统计（只读）</h2>
+            <p class="panel-note">
               本机「不是广告 / 漏检补标」裁决的聚合视图：只读展示，不上传、不自动调整检测阈值或词库，也不进配置备份。
               清空只删这些纠错记录，词库与其它设置不受影响。
             </p>
@@ -2287,16 +2771,8 @@ onMounted(loadFeedbackStats)
               </span>
               <span>{{ feedbackHint.text }}</span>
             </div>
-          </section>
-      </section>
-      <section v-show="active === 'filter' || active === 'enhance'" class="page" aria-label="功能">
-        <header class="content-head">
-          <div class="head-main">
-            <h1>{{ activeGroupTitle }}</h1>
-            <p class="content-sub">按开关启停，改动即时保存并持久化（默认全部关闭）。</p>
           </div>
-        </header>
-        <FeaturesSection v-if="activeGroupId" :group-id="activeGroupId" />
+        </div>
       </section>
     </main>
   </div>
@@ -2306,204 +2782,661 @@ onMounted(loadFeedbackStats)
 .options-shell {
   display: flex;
   min-height: 100vh;
-  /* 超宽屏（≥1200px）下把整体居中收窄：内容列 840px 之外全是空白会显得"贴左"。
-     梯度底仍由 body 提供，收窄只是内容区的事。 */
-  max-width: 1180px;
+  max-width: 1420px;
   margin: 0 auto;
-  /* 页面渐变由 body 提供（theme.css，background-attachment: fixed）：这里不再重复声明，
-     否则长页面会把渐变拉长，与固定视口的那份出现细微色差。 */
+  padding: 18px;
   color: var(--bh-text-primary);
+  box-sizing: border-box;
 }
 
+.options-shell *,
+.options-shell *::before,
+.options-shell *::after {
+  box-sizing: border-box;
+}
+
+/* ---------- 侧栏：228px 悬浮玻璃 + 品牌块 + 分组标签 + 线性图标 ---------- */
 .sidebar {
+  width: 228px;
+  flex: 0 0 228px;
+  position: sticky;
+  top: 18px;
+  align-self: flex-start;
+  height: calc(100vh - 36px);
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  width: 200px;
-  padding: 16px;
-  flex-shrink: 0;
-  /* 设置页很长（AI 组一张接一张）：侧栏常驻视口，滚到哪儿都能切分组。
-     原先是普通流内元素，滚过首屏就再也点不到导航。 */
-  position: sticky;
-  top: 0;
-  height: 100vh;
-  box-sizing: border-box;
+  padding: 18px 14px 14px;
+  background: var(--bh-surface-glass);
+  border: 1px solid var(--bh-glass-border);
+  border-radius: 22px;
+  backdrop-filter: blur(22px);
+  box-shadow: 0 12px 36px var(--bh-shadow-card);
   overflow-y: auto;
 }
 
-.sidebar-title {
-  font-weight: 700;
-  padding: 4px 8px 12px;
-  color: var(--bh-text-primary);
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px 18px;
 }
 
-/* 侧栏大类：AI 助手 6 页 / 功能 2 类，分隔标题把两组分开。 */
-.sidebar-section {
+.logo {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, var(--bh-primary), var(--bh-accent-pink));
+  display: grid;
+  place-items: center;
+  color: var(--bh-text-on-accent);
+  font-weight: 800;
+  font-size: 15px;
+  box-shadow: 0 6px 16px var(--bh-shadow-accent);
+}
+
+.brand-name {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+}
+
+.brand-sub {
   font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--bh-text-faint);
-  padding: 12px 10px 6px;
+  color: var(--bh-text-muted);
+  margin-top: 1px;
 }
 
-.sidebar-section:first-of-type {
-  padding-top: 0;
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.nav-group:first-child {
+  margin-top: 0;
+}
+
+.sidebar-section {
+  padding: 8px 10px 5px;
+  font-size: 11px;
+  color: var(--bh-text-faint);
+  font-weight: 600;
 }
 
 .sidebar-item {
-  text-align: left;
-  padding: 8px 12px;
-  border: none;
-  border-radius: 8px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
   background: transparent;
-  cursor: pointer;
-  font-size: 14px;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 11px;
   color: var(--bh-text-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.15s, color 0.15s;
+}
+
+.sidebar-item svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  opacity: 0.75;
 }
 
 .sidebar-item:hover {
-  background: var(--bh-purple-soft);
+  background: var(--bh-surface-inherit);
+  color: var(--bh-text-primary);
 }
 
 .sidebar-item.active {
   background: var(--bh-purple-soft);
-  color: var(--bh-primary);
-  font-weight: 600;
+  color: var(--bh-primary-deep);
+  font-weight: 650;
 }
 
+.sidebar-item.active svg {
+  opacity: 1;
+}
+
+.sidebar-foot {
+  margin-top: auto;
+  padding: 12px 10px 2px;
+  border-top: 1px solid var(--bh-border-hairline);
+  font-size: 11px;
+  color: var(--bh-text-faint);
+}
+
+/* ---------- 内容区与页头 ---------- */
 .content {
   flex: 1;
-  padding: 36px 44px 24px;
-  /* 单列、每页一到两张卡：宽松优先（并排双列读着紧张，已按反馈改回单列）。 */
-  max-width: 880px;
   min-width: 0;
+  padding: 22px 38px 60px 42px;
+  max-width: 1060px;
 }
 
-.content-head {
-  margin-bottom: 22px;
+.page {
+  display: block;
+}
+
+.page-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 20px;
+  margin-bottom: 24px;
   flex-wrap: wrap;
 }
 
-.head-main {
-  min-width: 0;
-  max-width: 580px;
+.page-head h1 {
+  margin: 0 0 6px;
+  font-size: 25px;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  font-weight: 650;
+  color: var(--bh-text-primary);
 }
 
-/* 状态摘要：一眼确认「配好了没、开了没」，不必逐页翻。 */
-.status-chips {
-  display: flex;
-  flex-wrap: wrap;
+.page-sub {
+  margin: 0;
+  color: var(--bh-text-secondary);
+  font-size: 13.5px;
+  max-width: 620px;
+  line-height: 1.6;
+}
+
+.head-badge {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  margin: 2px 0 0;
-  padding: 0;
-  list-style: none;
-  justify-content: flex-end;
-}
-
-.status-chip {
+  white-space: nowrap;
+  padding: 5px 10px;
+  border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--bh-text-muted);
-  background: var(--bh-surface-ghost);
-  border: 1px solid var(--bh-border-hairline);
-  border-radius: 999px;
-  padding: 3px 10px;
-  white-space: nowrap;
-}
-
-.status-chip.on {
   color: var(--bh-success-deep);
   background: var(--bh-success-soft);
-  border-color: var(--bh-border-success);
+  border: 1px solid var(--bh-border-success);
 }
 
-.status-chip.warn {
+.head-badge.warn {
   color: var(--bh-warn-deep);
   background: var(--bh-warn-soft);
   border-color: var(--bh-border-warn);
 }
 
-/* 一页一到两张卡：层次靠间距，不靠并排。 */
-.page > .card + .card {
-  margin-top: 18px;
-}
-
-.content-head h1 {
-  margin: 0 0 4px;
-  font-size: 20px;
-}
-
-.content-sub {
-  margin: 0;
-  color: var(--bh-text-secondary);
-  font-size: 13px;
+.head-badge .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .load-error {
-  color: var(--bh-danger);
+  color: var(--bh-danger-deep);
   font-size: 13px;
   margin: 0 0 16px;
 }
 
-.card {
-  background: var(--bh-surface-glass);
-  border: 1px solid var(--bh-glass-border);
-  border-radius: 16px;
-  padding: 20px 24px;
-  margin-bottom: 0;
-  box-shadow: 0 8px 24px var(--bh-shadow-card);
-  backdrop-filter: blur(12px);
+/* ---------- 分组标题 + 单面板行列表 ---------- */
+.section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 22px 2px 9px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--bh-text-secondary);
 }
 
-.card-title {
-  font-size: 13px;
-  font-weight: 700;
+.section-label span {
+  font-weight: 400;
+  color: var(--bh-text-muted);
+  font-size: 11.5px;
+  text-align: right;
+}
+
+.panel {
+  background: var(--bh-surface-glass);
+  border: 1px solid var(--bh-glass-border);
+  border-radius: 18px;
+  backdrop-filter: blur(20px);
+  box-shadow: 0 10px 28px var(--bh-shadow-card);
+  overflow: hidden;
+}
+
+.panel.pad {
+  padding: 20px 22px;
+}
+
+.panel-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--bh-text-primary);
   margin: 0 0 4px;
 }
 
-.card-note {
+.panel-note {
   font-size: 12.5px;
   color: var(--bh-text-muted);
-  margin: 0 0 14px;
   line-height: 1.7;
+  margin: 0 0 14px;
+  max-width: 660px;
 }
 
-.field {
-  display: block;
-  margin-bottom: 14px;
+.row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 22px;
+  padding: 15px 20px;
+  border-top: 1px solid var(--bh-border-hairline);
 }
 
-.field:last-child {
-  margin-bottom: 0;
+.row:first-child {
+  border-top: 0;
 }
 
-.field-label {
-  display: block;
+.row-main {
+  min-width: 0;
+}
+
+.row-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--bh-text-primary);
+}
+
+.row-desc {
+  font-size: 12px;
+  color: var(--bh-text-secondary);
+  margin-top: 3px;
+  max-width: 660px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.row-side {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 1px;
+}
+
+.switch-row {
+  cursor: pointer;
+}
+
+.switch-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.switch-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.overview-run-desc {
+  margin: 0 0 12px;
+}
+
+/* ---------- 概览 hero ---------- */
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.9fr);
+  background: var(--bh-surface-glass);
+  border: 1px solid var(--bh-glass-border);
+  border-radius: 22px;
+  backdrop-filter: blur(22px);
+  box-shadow: 0 16px 38px var(--bh-shadow-card);
+  overflow: hidden;
+}
+
+.hero-main {
+  padding: 24px 26px 22px;
+  min-width: 0;
+}
+
+.hero-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bh-primary-deep);
+  margin-bottom: 8px;
+}
+
+.hero h2 {
+  margin: 0 0 8px;
+  font-size: 22px;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  font-weight: 650;
+  color: var(--bh-text-primary);
+}
+
+.hero p {
+  margin: 0;
+  color: var(--bh-text-secondary);
+  font-size: 12.5px;
+  max-width: 520px;
+  line-height: 1.6;
+}
+
+.hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 16px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--bh-surface-inherit);
+  border: 1px solid var(--bh-border-hairline);
+  font-size: 11px;
+  color: var(--bh-text-secondary);
+  font-weight: 500;
+}
+
+.pill.ok {
+  color: var(--bh-success-deep);
+  background: var(--bh-success-soft);
+  border-color: var(--bh-border-success);
+}
+
+.pill.warn {
+  color: var(--bh-warn-deep);
+  background: var(--bh-warn-soft);
+  border-color: var(--bh-border-warn);
+}
+
+.hero-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border-left: 1px solid var(--bh-border-hairline);
+  background: var(--bh-surface-inherit);
+  min-width: 0;
+}
+
+.stat {
+  padding: 22px 10px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  border-left: 1px solid var(--bh-border-hairline);
+  min-width: 0;
+}
+
+.stat:first-child {
+  border-left: 0;
+}
+
+.stat-num {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--bh-text-primary);
+  line-height: 1.2;
+}
+
+.stat-num small {
   font-size: 12px;
   font-weight: 600;
   color: var(--bh-text-secondary);
-  margin-bottom: 6px;
+  margin-left: 2px;
 }
 
-input {
+.stat-label {
+  font-size: 11.5px;
+  color: var(--bh-text-muted);
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.overview-grid {
+  margin-top: 18px;
+}
+
+.shortcut {
   width: 100%;
-  max-width: 420px;
-  box-sizing: border-box;
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--bh-border-hairline);
-  background: var(--bh-surface-input);
-  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  border: 0;
+  border-top: 1px solid var(--bh-border-hairline);
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
   font-family: inherit;
+}
+
+.shortcut:first-child {
+  border-top: 0;
+}
+
+.shortcut:hover {
+  background: var(--bh-surface-inherit);
+}
+
+.shortcut > span:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.shortcut-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bh-text-primary);
+}
+
+.shortcut-desc {
+  font-size: 11.5px;
+  color: var(--bh-text-muted);
+  margin-top: 2px;
+}
+
+.arrow {
+  color: var(--bh-text-faint);
+  font-size: 15px;
+}
+
+/* ---------- tabs / chips ---------- */
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--bh-surface-inherit);
+  border: 1px solid var(--bh-border-hairline);
+  border-radius: 14px;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: 20px;
+}
+
+.tab {
+  border: 0;
+  background: transparent;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--bh-text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.tab:hover {
+  color: var(--bh-text-primary);
+}
+
+.tab.active {
+  background: var(--bh-surface-input);
+  color: var(--bh-primary-deep);
+  box-shadow: 0 2px 8px var(--bh-shadow-card);
+}
+
+.tab-page {
+  min-width: 0;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 9px;
+}
+
+/* ---------- 开关 ---------- */
+.switch {
+  position: relative;
+  display: inline-flex;
+  width: 38px;
+  height: 22px;
+  flex: 0 0 38px;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.switch-track {
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--bh-border-strong);
+  transition: background 0.18s;
+}
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bh-surface-knob);
+  box-shadow: 0 1px 3px var(--bh-shadow-knob);
+  transition: transform 0.18s;
+}
+
+.switch input:checked ~ .switch-track {
+  background: linear-gradient(135deg, var(--bh-primary), var(--bh-primary-bright));
+}
+
+.switch input:checked ~ .switch-knob {
+  transform: translateX(16px);
+}
+
+.switch input:focus-visible ~ .switch-track {
+  outline: 2px solid var(--bh-primary);
+  outline-offset: 2px;
+}
+
+.switch input:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* ---------- 表单 ---------- */
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 15px 16px;
+  align-items: start;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+
+.field.wide {
+  grid-column: 1 / -1;
+}
+
+.field-label,
+.field > label,
+.field > .flabel {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bh-text-secondary);
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+input[type='text'],
+input[type='url'],
+input[type='password'],
+input:not([type]),
+select,
+textarea {
+  width: 100%;
+  border: 1px solid var(--bh-border-strong);
+  background: var(--bh-surface-input);
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 13px;
   color: var(--bh-text-primary);
   outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 
-input:focus {
+textarea {
+  resize: vertical;
+  line-height: 1.6;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
   border-color: var(--bh-primary);
   box-shadow: 0 0 0 3px var(--bh-shadow-focus);
 }
@@ -2514,57 +3447,267 @@ input.inheriting {
   color: var(--bh-text-muted);
 }
 
+.field-hint {
+  display: block;
+  font-size: 11.5px;
+  color: var(--bh-text-muted);
+  line-height: 1.55;
+  margin-top: 0;
+}
+
 .combo-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: 420px;
+  min-width: 0;
 }
 
 .combo-row .grow {
   flex: 1;
+  min-width: 0;
 }
 
-/* 广告词库：一行「词条 + 品类 + 补录」，下面挂可选备注与已补录列表。 */
-select {
-  box-sizing: border-box;
-  padding: 9px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--bh-border-hairline);
-  background: var(--bh-surface-input);
-  font-size: 12.5px;
+.input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.inline-feedback {
+  margin-top: 0;
+}
+
+/* ---------- 按钮 ---------- */
+button {
   font-family: inherit;
-  color: var(--bh-text-primary);
+}
+
+.ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--bh-border-strong);
+  background: var(--bh-surface-input);
+  border-radius: 999px;
+  padding: 8px 15px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--bh-text-secondary);
   cursor: pointer;
+  white-space: nowrap;
+  transition: box-shadow 0.15s, background 0.15s, color 0.15s;
 }
 
-select:focus {
+.ghost:hover:not(:disabled) {
+  box-shadow: 0 4px 12px var(--bh-shadow-card);
+  color: var(--bh-text-primary);
+}
+
+.ghost:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ghost.danger {
+  color: var(--bh-danger-deep);
+  border-color: var(--bh-border-danger);
+  background: transparent;
+}
+
+.ghost.danger:hover:not(:disabled) {
+  background: var(--bh-danger-soft);
+}
+
+.ghost.dashed {
+  border-style: dashed;
+  background: transparent;
+}
+
+.ghost.small {
+  padding: 6px 11px;
+  font-size: 11.5px;
+}
+
+.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  background: linear-gradient(135deg, var(--bh-primary-deep), var(--bh-primary-bright));
+  color: var(--bh-text-on-accent);
+  border-radius: 999px;
+  padding: 9px 18px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 16px var(--bh-shadow-accent);
+}
+
+.primary:hover {
+  filter: brightness(1.05);
+}
+
+.primary:disabled {
+  opacity: 0.55;
+  cursor: default;
+  box-shadow: none;
+}
+
+/* ---------- 高级折叠 ---------- */
+.acc {
+  border-top: 1px solid var(--bh-border-hairline);
+}
+
+.acc:first-child {
+  border-top: 0;
+}
+
+.acc-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 0;
+  background: transparent;
+  padding: 14px 20px;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.acc-head:hover {
+  background: var(--bh-surface-inherit);
+}
+
+.acc-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.acc-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bh-text-primary);
+}
+
+.acc-desc {
+  font-size: 11.5px;
+  color: var(--bh-text-muted);
+  margin-top: 2px;
+  line-height: 1.5;
+}
+
+.chev {
+  color: var(--bh-text-faint);
+  font-size: 13px;
+  transition: transform 0.15s;
+}
+
+.acc-head[aria-expanded='true'] .chev {
+  transform: rotate(90deg);
+}
+
+.acc-body {
+  padding: 0 20px 18px;
+}
+
+.acc-form {
+  margin-top: 4px;
+}
+
+.acc-body .row.switch-row-plain {
+  padding: 12px 0;
+  border-top: 1px solid var(--bh-border-hairline);
+}
+
+.acc-body > .row.switch-row-plain:first-of-type {
+  padding-top: 4px;
+  border-top: 0;
+}
+
+.acc-body .row.switch-row-plain.wide {
+  grid-column: 1 / -1;
+}
+
+/* ---------- 配置方案 ---------- */
+.chat-endpoint-card.is-draft {
   border-color: var(--bh-primary);
-  box-shadow: 0 0 0 3px var(--bh-shadow-focus);
+  box-shadow: 0 0 0 3px var(--bh-shadow-focus), 0 10px 28px var(--bh-shadow-card);
 }
 
+.profile-draft {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px dashed var(--bh-border-hairline);
+}
+
+.profile-draft-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.profile-draft-hint {
+  flex: 1;
+  min-width: 200px;
+  margin-top: 0;
+}
+
+.profile-name-field {
+  flex: 1;
+  min-width: 180px;
+}
+
+.profile-warn {
+  color: var(--bh-warn-deep);
+}
+
+.profile-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.profile-row select {
+  flex: 1;
+  min-width: 160px;
+}
+
+/* ---------- 广告词库 / 备份 / 纠错统计 ---------- */
 .corpus-add {
   display: flex;
   align-items: center;
   gap: 10px;
-  max-width: 560px;
+  max-width: 660px;
+  margin-bottom: 10px;
 }
 
 .corpus-add .grow {
   flex: 1;
-  max-width: none;
+  min-width: 0;
 }
 
 .corpus-note-input {
-  margin-top: 10px;
-  max-width: 560px;
+  max-width: 660px;
+  margin-bottom: 4px;
+  margin-top: 0;
 }
 
 .corpus-list {
   list-style: none;
   margin: 14px 0 0;
   padding: 0;
-  max-height: 220px;
+  max-height: 260px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -2580,6 +3723,7 @@ select:focus {
   border-radius: 10px;
   background: var(--bh-surface-item);
   font-size: 13px;
+  min-width: 0;
 }
 
 .corpus-word {
@@ -2604,43 +3748,66 @@ select:focus {
   flex: 1;
 }
 
+.corpus-hits {
+  font-size: 11px;
+  color: var(--bh-success);
+  background: var(--bh-success-soft);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.corpus-hits.zero {
+  color: var(--bh-text-disabled);
+  background: var(--bh-purple-soft);
+}
+
+.corpus-del {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--bh-text-disabled);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.corpus-del:hover {
+  color: var(--bh-danger);
+  background: var(--bh-danger-soft);
+}
+
+.corpus-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
 .corpus-batch {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 10px;
-  max-width: 560px;
+  max-width: 660px;
 }
 
 .corpus-batch-input {
   width: 100%;
-  box-sizing: border-box;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--bh-border-hairline);
-  background: var(--bh-surface-subtle);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--bh-text-primary);
-  resize: vertical;
 }
 
 .corpus-batch .ghost {
   align-self: flex-start;
 }
 
-/* BV 号 + 时间点提取候选：折叠时只占一行；展开后是迷你表单 + 候选 chip。 */
 .corpus-lookup {
   margin-top: 4px;
 }
 
 .corpus-lookup-body {
-  max-width: 560px;
-}
-
-.corpus-lookup-body .field-hint {
-  line-height: 1.6;
+  max-width: 660px;
 }
 
 .lookup-time {
@@ -2675,7 +3842,46 @@ select:focus {
   background: var(--bh-purple-soft);
 }
 
-/* 误判纠错统计卡：顶部计数一行，下面是最近记录（kind 徽标 / BV 链接 / 区间 / 时间）。 */
+.corpus-patch {
+  width: 100%;
+  max-width: 660px;
+  margin-top: 12px;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  background: var(--bh-surface-subtle);
+}
+
+.backup-actions {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+
+.backup-secret-row {
+  padding: 0 0 14px;
+  border-top: 0;
+}
+
+.backup-text {
+  margin-top: 0;
+}
+
+.backup-file {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+}
+
+.backup-file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
 .corpus-stats-summary {
   margin: 12px 0 0;
   font-size: 13px;
@@ -2724,236 +3930,6 @@ select:focus {
   color: var(--bh-text-faint);
 }
 
-.corpus-hits {
-  font-size: 11px;
-  color: var(--bh-success);
-  background: var(--bh-success-soft);
-  border-radius: 999px;
-  padding: 2px 8px;
-  white-space: nowrap;
-}
-
-.corpus-hits.zero {
-  color: var(--bh-text-disabled);
-  background: var(--bh-purple-soft);
-}
-
-.corpus-del {
-  margin-left: auto;
-  border: none;
-  background: transparent;
-  color: var(--bh-text-disabled);
-  font-size: 12px;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 6px;
-  flex-shrink: 0;
-}
-
-.corpus-del:hover {
-  color: var(--bh-danger);
-  background: var(--bh-danger-soft);
-}
-
-.corpus-actions {
-  display: flex;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.ghost.danger {
-  color: var(--bh-danger);
-  border-color: var(--bh-border-danger);
-}
-
-.ghost.danger:hover:not(:disabled) {
-  background: var(--bh-danger-soft);
-}
-
-.corpus-patch {
-  width: 100%;
-  max-width: 560px;
-  box-sizing: border-box;
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--bh-border-hairline);
-  background: var(--bh-surface-subtle);
-  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--bh-text-primary);
-  resize: vertical;
-}
-
-/* 备份卡片：文件选择伪装成 ghost 按钮（原生 input 不参与视觉）。 */
-.backup-file {
-  position: relative;
-  overflow: hidden;
-  display: inline-flex;
-  align-items: center;
-}
-
-.backup-file input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.field-hint {
-  display: block;
-  font-size: 12px;
-  color: var(--bh-text-muted);
-  margin-top: 6px;
-}
-
-button {
-  font-family: inherit;
-}
-
-.ghost {
-  border: 1px solid var(--bh-border-hairline);
-  background: var(--bh-surface-ghost);
-  border-radius: 10px;
-  padding: 9px 14px;
-  font-size: 12.5px;
-  color: var(--bh-primary);
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.ghost:hover:not(:disabled) {
-  background: var(--bh-purple-soft);
-}
-
-.ghost:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-/* 总开关：track 36×20 胶囊 + 16px 白圆 knob，开态渐变（与 popup 快开关同源视觉）。 */
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  cursor: pointer;
-}
-
-.switch-row + .switch-row {
-  margin-top: 14px;
-}
-
-.switch-info {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.switch-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--bh-text-primary);
-}
-
-.switch {
-  position: relative;
-  display: inline-block;
-  width: 36px;
-  height: 20px;
-  flex-shrink: 0;
-}
-
-.switch input {
-  position: absolute;
-  inset: 0;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.switch-track {
-  position: absolute;
-  inset: 0;
-  border-radius: 999px;
-  background: var(--bh-border-hairline);
-  transition: background 180ms ease;
-}
-
-.switch-knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--bh-surface-knob);
-  box-shadow: 0 1px 3px var(--bh-shadow-knob);
-  transition: transform 180ms ease;
-}
-
-.switch input:checked ~ .switch-track {
-  background: linear-gradient(135deg, var(--bh-primary), var(--bh-accent-pink));
-}
-
-.switch input:checked ~ .switch-knob {
-  transform: translateX(16px);
-}
-
-.switch input:focus-visible ~ .switch-track {
-  outline: 2px solid var(--bh-primary);
-  outline-offset: 2px;
-}
-
-/* ---------- 配置方案 ---------- */
-/* 新建方案模式：同一张表被清空成草稿，整卡描边提示「现在填的是新方案」。 */
-.chat-endpoint-card.is-draft {
-  border-color: var(--bh-primary);
-  box-shadow: 0 0 0 3px var(--bh-shadow-focus), 0 8px 24px var(--bh-shadow-card);
-}
-
-.profile-draft {
-  margin-bottom: 16px;
-  padding-bottom: 14px;
-  border-bottom: 1px dashed var(--bh-border-hairline);
-}
-
-.profile-draft-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
-}
-
-.profile-draft-hint {
-  flex: 1;
-  min-width: 0;
-}
-
-.profile-name-field {
-  flex: 1;
-  min-width: 0;
-  margin-bottom: 0;
-}
-
-.profile-warn {
-  color: var(--bh-warn);
-}
-
-.profile-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.profile-row select {
-  flex: 1;
-  min-width: 0;
-}
-
 /* ---------- 反馈行（内联测试 / 方案 / 词库共用：徽标 + 文案） ---------- */
 .feedback {
   display: flex;
@@ -2992,7 +3968,6 @@ button {
   border: 1px solid var(--bh-border-danger);
 }
 
-/* 黄灯：可达但没体检到底（第三方服务未提供体检接口），不是错误，别用红色吓人。 */
 .feedback.warn {
   background: var(--bh-warn-soft);
   color: var(--bh-warn);
@@ -3000,10 +3975,18 @@ button {
 }
 
 /* ---------- 诊断控制台：终端样式（黑底等宽、绿提示符、点击刷新） ---------- */
+.mini-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
 .diag-log-actions {
   display: flex;
   gap: 10px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
 }
 
 .bh-terminal {
@@ -3153,18 +4136,26 @@ button {
   font-size: 11px;
 }
 
-/* 保存条吸底：连接 / 去广告识别两页共用，保存入口不该只在最底部（其它页无未保存表单，不出现）。 */
+/* ---------- 保存条：只在服务与方案页，贴底悬浮 ---------- */
 .actions {
   position: sticky;
-  bottom: 0;
-  z-index: 2;
+  bottom: 16px;
+  z-index: 5;
+  margin-top: 20px;
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-top: 20px;
-  padding: 12px 0 16px;
-  background: linear-gradient(to top, var(--bh-page-to) 62%, transparent);
-  backdrop-filter: blur(6px);
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: var(--bh-surface-glass);
+  border: 1px solid var(--bh-glass-border);
+  border-radius: 16px;
+  backdrop-filter: blur(22px);
+  box-shadow: 0 12px 32px var(--bh-shadow-card);
+}
+
+.actions .field-hint {
+  margin-top: 0;
 }
 
 .actions .feedback {
@@ -3174,23 +4165,155 @@ button {
 .actions-note {
   margin-left: auto;
   font-size: 11.5px;
-  color: var(--bh-text-faint);
+  color: var(--bh-text-muted);
   text-align: right;
 }
 
-.primary {
-  border: none;
-  background: linear-gradient(135deg, var(--bh-primary-deep), var(--bh-primary-bright));
-  color: var(--bh-text-on-accent);
-  border-radius: 10px;
-  padding: 10px 22px;
-  font-size: 13.5px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 4px 14px var(--bh-shadow-accent);
-}
+/* ---------- 移动端 ≤900px：侧栏变顶部导航、两列变一列、统计保留三列 ---------- */
+@media (max-width: 900px) {
+  .options-shell {
+    flex-direction: column;
+    padding: 10px;
+    max-width: none;
+  }
 
-.primary:hover {
-  filter: brightness(1.05);
+  .sidebar {
+    width: 100%;
+    flex: none;
+    height: auto;
+    position: static;
+    padding: 10px 10px 9px;
+    border-radius: 16px;
+    overflow: visible;
+  }
+
+  .brand {
+    padding: 0 4px 10px;
+  }
+
+  .brand .logo {
+    width: 30px;
+    height: 30px;
+    flex-basis: 30px;
+    font-size: 13px;
+  }
+
+  .nav-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-bottom: 2px;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .nav-group {
+    display: contents;
+  }
+
+  .sidebar-section,
+  .sidebar-foot {
+    display: none;
+  }
+
+  .sidebar-item {
+    white-space: nowrap;
+    padding: 8px 11px;
+    font-size: 12.5px;
+    width: auto;
+  }
+
+  .content {
+    flex: none;
+    width: 100%;
+    max-width: none;
+    padding: 12px 2px 40px;
+  }
+
+  .page-head {
+    margin-bottom: 16px;
+  }
+
+  .page-head h1 {
+    font-size: 22px;
+  }
+
+  .section-label {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .section-label span {
+    text-align: left;
+  }
+
+  .hero {
+    grid-template-columns: 1fr;
+  }
+
+  .hero-main {
+    padding: 18px 16px 16px;
+  }
+
+  .hero-stats {
+    border-left: 0;
+    border-top: 1px solid var(--bh-border-hairline);
+  }
+
+  .stat {
+    padding: 15px 8px;
+  }
+
+  .stat-num {
+    font-size: 20px;
+  }
+
+  .grid-2,
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .field.wide {
+    grid-column: auto;
+  }
+
+  .row {
+    padding: 13px 14px;
+    gap: 12px;
+  }
+
+  .panel.pad {
+    padding: 16px;
+  }
+
+  .acc-head {
+    padding: 12px 14px;
+  }
+
+  .acc-body {
+    padding: 0 14px 14px;
+  }
+
+  .actions {
+    bottom: 8px;
+    padding: 10px 12px;
+  }
+
+  .actions-note {
+    display: none;
+  }
+
+  .corpus-add {
+    flex-wrap: wrap;
+  }
+
+  .corpus-add .grow {
+    flex: 1 1 100%;
+  }
+
+  .corpus-note {
+    white-space: normal;
+  }
 }
 </style>

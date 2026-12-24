@@ -9,6 +9,7 @@ import { readUserCorpus } from '../modules/ai/rag/user-corpus'
 import { AD_FEEDBACK_STORAGE_KEY } from '../modules/content/ad-feedback'
 import { resetPlayerApiCache } from '../modules/video/collectors'
 import { resetWbiKeyCache } from '../modules/video/wbi'
+import { todayString } from '../modules/content/logic'
 import type { AiSettings } from '../modules/settings'
 
 afterEach(() => {
@@ -63,11 +64,19 @@ function hasSaveSettingsButton(wrapper: ReturnType<typeof mount>): boolean {
     .some((item) => item.text().includes('保存设置'))
 }
 
-/** 点侧栏切到指定聚焦页（v-show 切页不丢已填表单）。 */
+/** 点侧栏切到指定顶层页（v-show 切页不丢已填表单）。 */
 async function openOptionsPage(wrapper: ReturnType<typeof mount>, label: string): Promise<void> {
   const nav = wrapper.findAll('button.sidebar-item').find((item) => item.text() === label)
   if (!nav) throw new Error(`找不到页面：${label}`)
   await nav.trigger('click')
+  await flushPromises()
+}
+
+/** 点当前页内的页签（role=tab，按文案匹配）。 */
+async function openTab(wrapper: ReturnType<typeof mount>, label: string): Promise<void> {
+  const tab = wrapper.findAll('[role="tab"]').find((item) => item.text() === label)
+  if (!tab) throw new Error(`找不到页签：${label}`)
+  await tab.trigger('click')
   await flushPromises()
 }
 
@@ -82,12 +91,9 @@ function hiddenByDisplayNone(el: Element): boolean {
   return false
 }
 
-/**
- * 连接页「对话端点」主工作表单的字段（不含「新建方案」新表里的同名字段）。
- * 新表也在连接页内，主表单与新表各有一套 url/model 输入框——按位置区分。
- */
+/** 服务与方案页「对话端点」主工作表单的字段。 */
 function chatField(wrapper: ReturnType<typeof mount>, selector: string) {
-  return wrapper.find(`.page[aria-label="连接"] .chat-endpoint-card ${selector}`)
+  return wrapper.find(`.page[aria-label="服务与方案"] .chat-endpoint-card ${selector}`)
 }
 
 /** 去广告识别页「向量端点」折叠区（#advanced-embed）内的字段。 */
@@ -751,6 +757,8 @@ describe('options AI 助手表单', () => {
 
     const wrapper = mount(App)
     await flushPromises()
+    await openOptionsPage(wrapper, '备份与诊断')
+    await openTab(wrapper, '诊断')
 
     const item = wrapper.find('.diag-log-item')
     expect(item.exists()).toBe(true)
@@ -761,7 +769,7 @@ describe('options AI 助手表单', () => {
     expect(item.text()).toContain('https://ark.example/api/coding')
     expect(wrapper.text()).toContain('1/20 条')
 
-    await findButton(wrapper, '清空').trigger('click')
+    await findButton(wrapper, '清空失败记录').trigger('click')
     await flushPromises()
     expect(wrapper.find('.diag-log-item').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂无失败记录')
@@ -961,45 +969,24 @@ describe('options AI 助手表单', () => {
 
 describe('功能分组（Epic1-S1.4）', () => {
   async function openGroup(wrapper: ReturnType<typeof mount>, title: string): Promise<void> {
-    const nav = wrapper.findAll('button.sidebar-item').find((item) => item.text() === title)
-    if (!nav) throw new Error(`找不到分组：${title}`)
-    await nav.trigger('click')
-    await flushPromises()
+    await openOptionsPage(wrapper, '视频体验')
+    await openTab(wrapper, title)
   }
 
-  /** 切到某个 AI 页（六页各自聚焦，页内 v-show 切换，状态不丢）。 */
-  async function openAiPage(wrapper: ReturnType<typeof mount>, label: string): Promise<void> {
-    await openGroup(wrapper, label)
-  }
-
-  it('侧栏分两个大类共 8 个聚焦页；功能行带标题/描述/适用范围', async () => {
+  it('视频体验页内两 tab；功能行带标题/描述/适用范围', async () => {
     const wrapper = mount(App)
     await flushPromises()
-    const navTexts = wrapper.findAll('button.sidebar-item').map((item) => item.text())
-    // AI 助手拆成 6 页（原先 8 张卡挤在一列滚）+ 功能 2 类；大类标题把两组分开。
-    expect(navTexts).toEqual([
-      '连接',
-      '总开关',
-      '去广告识别',
-      '广告词库',
-      '备份',
-      '诊断',
-      '过滤视频',
-      '功能增强',
-    ])
-    expect(wrapper.findAll('.sidebar-section').map((item) => item.text())).toEqual(['AI 助手', '功能'])
 
     await openGroup(wrapper, '过滤视频')
-    const names = wrapper.findAll('.switch-name').map((item) => item.text())
+    const filterPanel = wrapper.find('#video-panel-filter')
+    const names = filterPanel.findAll('.switch-name').map((item) => item.text())
     expect(names.some((t) => t.includes('视频筛选'))).toBe(true)
     expect(names.some((t) => t.includes('广告视频'))).toBe(true)
     expect(names.some((t) => t.includes('推广视频'))).toBe(true)
     expect(names.some((t) => t.includes('标签视频'))).toBe(true)
     // 适用范围标签在场；默认全部关闭。
-    expect(wrapper.findAll('.applies-tag').length).toBe(4)
-    // 只断言功能页自身的开关默认全关（AI 页的面板/章节标记默认是开的，也在同一棵 DOM 里）。
-    const featurePage = wrapper.find('.page[aria-label="功能"]')
-    for (const box of featurePage.findAll('input[type="checkbox"]')) {
+    expect(filterPanel.findAll('.applies-tag').length).toBe(4)
+    for (const box of filterPanel.findAll('input[type="checkbox"]')) {
       expect((box.element as HTMLInputElement).checked).toBe(false)
     }
   })
@@ -1074,9 +1061,8 @@ describe('功能分组（Epic1-S1.4）', () => {
 
 describe('筛选规则面板（Epic2-S2.6）', () => {
   async function openFilterGroupWithPanel(wrapper: ReturnType<typeof mount>): Promise<void> {
-    const nav = wrapper.findAll('button.sidebar-item').find((item) => item.text() === '过滤视频')
-    await nav!.trigger('click')
-    await flushPromises()
+    await openOptionsPage(wrapper, '视频体验')
+    await openTab(wrapper, '过滤视频')
     // 开启「视频筛选」让面板展开。
     const toggle = wrapper.find('input[aria-label="视频筛选开关"]')
     await toggle.setValue(true)
@@ -1492,7 +1478,7 @@ describe('配置方案（新建方案 / 应用）', () => {
       apiKey: 'k-new',
     })
 
-    await openOptionsPage(wrapper, '去广告识别')
+    await openOptionsPage(wrapper, '服务与方案')
     expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
     expect(saveDraftButton(wrapper).exists()).toBe(true)
     expect(hasSaveSettingsButton(wrapper)).toBe(false)
@@ -1522,7 +1508,7 @@ describe('配置方案（新建方案 / 应用）', () => {
     })
     expect(list[0]!.settings).not.toHaveProperty('detectApiUrl')
 
-    // 去广告识别页底栏给出可见的成功反馈。
+    // 服务与方案页底栏给出可见的成功反馈。
     const feedback = wrapper.find('.actions .feedback.ok')
     expect(feedback.exists()).toBe(true)
     expect(hiddenByDisplayNone(feedback.element)).toBe(false)
@@ -1538,23 +1524,17 @@ describe('配置方案（新建方案 / 应用）', () => {
     expect(await storedSettings()).toEqual(beforeStorage)
   })
 
-  it('去广告识别页新建方案：校验失败在底栏可见，连接页不重复渲染', async () => {
+  it('服务与方案页新建方案：校验失败在底栏单处可见，不重复渲染', async () => {
     const wrapper = mount(App)
     await flushPromises()
+    await openOptionsPage(wrapper, '服务与方案')
 
     await startDraftButton(wrapper).trigger('click')
     await flushPromises()
-
-    // 连接页仍由对话端点卡内反馈承担，底栏不重复渲染。
-    await saveDraftButton(wrapper).trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.actions .feedback').exists()).toBe(false)
-    expect(wrapper.find('.page[aria-label="连接"] .feedback.fail').text()).toContain('先给方案起个名字')
-
-    await openOptionsPage(wrapper, '去广告识别')
     await saveDraftButton(wrapper).trigger('click')
     await flushPromises()
 
+    expect(wrapper.findAll('.feedback.fail')).toHaveLength(1)
     const feedback = wrapper.find('.actions .feedback.fail')
     expect(feedback.exists()).toBe(true)
     expect(hiddenByDisplayNone(feedback.element)).toBe(false)
@@ -1591,7 +1571,7 @@ describe('配置方案（新建方案 / 应用）', () => {
       apiKey: 'k-new',
     })
 
-    await openOptionsPage(wrapper, '去广告识别')
+    await openOptionsPage(wrapper, '服务与方案')
     await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
     await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
     await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
@@ -1604,7 +1584,7 @@ describe('配置方案（新建方案 / 应用）', () => {
     await detectField(wrapper, 'select').setValue('anthropic')
 
     // 运行模式与服务器字段也在草稿期间改掉：先换地址/令牌，再关回退、关服务器。
-    await openOptionsPage(wrapper, '连接')
+    await openOptionsPage(wrapper, '服务与方案')
     await wrapper.find(`input[placeholder="${SERVER_URL_PLACEHOLDER}"]`).setValue('https://srv-new.example')
     await wrapper.find('input[placeholder="可留空"]').setValue('tok-new')
     await wrapper.find('input[aria-label="服务器失败时回退直连"]').setValue(false)
@@ -1680,7 +1660,7 @@ describe('配置方案（新建方案 / 应用）', () => {
     await wrapper.find('input[placeholder="可留空"]').setValue('tok-new')
     await wrapper.find('input[aria-label="服务器失败时回退直连"]').setValue(true)
 
-    await openOptionsPage(wrapper, '去广告识别')
+    await openOptionsPage(wrapper, '服务与方案')
     await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
     await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
     await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
@@ -1752,8 +1732,8 @@ describe('配置方案（新建方案 / 应用）', () => {
   })
 })
 
-describe('去广告识别页共用保存条', () => {
-  it('去广告识别页显示「保存设置」，改向量端点后直接保存写回 storage；其它页保持隐藏', async () => {
+describe('服务与方案页共用保存条', () => {
+  it('服务与方案页显示「保存设置」，改向量端点后直接保存写回 storage；其它页保持隐藏', async () => {
     await chrome.storage.sync.set({
       aiAssistantSettings: {
         apiUrl: 'https://chat.example/v1',
@@ -1767,19 +1747,19 @@ describe('去广告识别页共用保存条', () => {
     const wrapper = mount(App)
     await flushPromises()
 
-    // 单个共用保存条：连接页默认可见。
+    // 单个共用保存条：默认首屏是概览，保存条隐藏；切到服务与方案即出现。
     expect(wrapper.findAll('.actions')).toHaveLength(1)
-    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(true)
 
-    await openOptionsPage(wrapper, '去广告识别')
+    await openOptionsPage(wrapper, '服务与方案')
     expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
     expect(saveSettingsButton(wrapper).text()).toContain('保存设置')
 
-    // 非连接/去广告识别页：共用保存条隐藏。
-    await openOptionsPage(wrapper, '总开关')
+    // 其它页没有未保存表单：共用保存条隐藏。
+    await openOptionsPage(wrapper, 'AI 功能')
     expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(true)
 
-    await openOptionsPage(wrapper, '去广告识别')
+    await openOptionsPage(wrapper, '服务与方案')
     await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
     await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
     await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
@@ -1809,7 +1789,7 @@ describe('auto 回退说明与 ADR-0003 真实行为一致', () => {
     const wrapper = mount(App)
     await flushPromises()
 
-    const text = wrapper.find('.page[aria-label="连接"]').text()
+    const text = wrapper.find('.page[aria-label="服务与方案"]').text()
     expect(text).toContain('只在回答开始输出前回退')
     expect(text).toContain('不会自动重试')
   })
@@ -2029,8 +2009,10 @@ describe('误判纠错只读统计卡', () => {
     })
     const wrapper = mount(App)
     await flushPromises()
+    await openOptionsPage(wrapper, '备份与诊断')
+    await openTab(wrapper, '纠错统计')
 
-    const page = wrapper.find('.page[aria-label="诊断"]')
+    const page = wrapper.find('#maintain-panel-feedback')
     expect(page.text()).toContain('不是广告 1 段')
     expect(page.text()).toContain('漏检补标 2 段')
     expect(page.text()).toContain('涉及 2 个视频')
@@ -2049,7 +2031,9 @@ describe('误判纠错只读统计卡', () => {
   it('没有记录时是空态且清空按钮禁用；只读卡不产生写入', async () => {
     const wrapper = mount(App)
     await flushPromises()
-    const page = wrapper.find('.page[aria-label="诊断"]')
+    await openOptionsPage(wrapper, '备份与诊断')
+    await openTab(wrapper, '纠错统计')
+    const page = wrapper.find('#maintain-panel-feedback')
     expect(page.text()).toContain('还没有误判纠错记录')
     const clear = wrapper.find('[aria-label="清空纠错记录"]')
     expect((clear.element as HTMLButtonElement).disabled).toBe(true)
@@ -2063,6 +2047,8 @@ describe('误判纠错只读统计卡', () => {
     })
     const wrapper = mount(App)
     await flushPromises()
+    await openOptionsPage(wrapper, '备份与诊断')
+    await openTab(wrapper, '纠错统计')
 
     const removeSpy = chrome.storage.local.remove as unknown as ReturnType<typeof vi.fn>
     removeSpy.mockRejectedValueOnce(new Error('quota'))
@@ -2140,5 +2126,414 @@ describe('多标签页并发保存（ADR-0004：读-合并-写语义）', () => 
     // 空差异不落库（否则会无谓触发其它标签页的 onChanged 合并）。
     expect(setSpy.mock.calls.length).toBe(callsBefore)
     expect(wrapper.text()).toContain('没有需要保存的修改')
+  })
+})
+
+// ---------- #29 设置页重组：5 顶层页 + 页内 tab ----------
+
+describe('设置页信息架构（#29）', () => {
+  function visiblePageLabels(wrapper: ReturnType<typeof mount>): (string | undefined)[] {
+    return wrapper
+      .findAll('.page')
+      .filter((page) => !hiddenByDisplayNone(page.element))
+      .map((page) => page.attributes('aria-label'))
+  }
+
+  function normalizeText(node: { text(): string }): string {
+    return node.text().replace(/\s+/g, ' ')
+  }
+
+  it('默认渲染概览；侧栏 5 个顶层入口与分组顺序正确；切页与页内 tab 均渲染对应内容', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.findAll('button.sidebar-item').map((item) => item.text())).toEqual([
+      '概览',
+      '服务与方案',
+      'AI 功能',
+      '视频体验',
+      '备份与诊断',
+    ])
+    expect(wrapper.findAll('.sidebar-section').map((item) => item.text())).toEqual([
+      'AI 助手',
+      '播放与页面',
+      '维护',
+    ])
+    expect(visiblePageLabels(wrapper)).toEqual(['概览'])
+    expect(wrapper.find('.page[aria-label="概览"] .head-badge').text()).toContain('端点未配置')
+
+    await openOptionsPage(wrapper, '服务与方案')
+    expect(visiblePageLabels(wrapper)).toEqual(['服务与方案'])
+    expect(wrapper.find('.page[aria-label="服务与方案"] h1').text()).toBe('服务与方案')
+    expect(wrapper.find('.chat-endpoint-card').exists()).toBe(true)
+    expect(wrapper.find('#advanced-embed').exists()).toBe(true)
+    expect(wrapper.find('#advanced-detect').exists()).toBe(true)
+
+    await openOptionsPage(wrapper, 'AI 功能')
+    expect(visiblePageLabels(wrapper)).toEqual(['AI 功能'])
+    expect(wrapper.find('#aifeature-tab-ad').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-ad').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-panel').element)).toBe(true)
+    await openTab(wrapper, '总结与提问')
+    expect(wrapper.find('#aifeature-tab-panel').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-panel').element)).toBe(false)
+    await openTab(wrapper, '广告词库')
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-corpus').element)).toBe(false)
+    expect(wrapper.find('input[aria-label="补录词条"]').exists()).toBe(true)
+
+    await openOptionsPage(wrapper, '视频体验')
+    expect(visiblePageLabels(wrapper)).toEqual(['视频体验'])
+    expect(wrapper.find('#video-tab-filter').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-filter').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-enhance').element)).toBe(true)
+    await openTab(wrapper, '功能增强')
+    expect(wrapper.find('#video-tab-enhance').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-enhance').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-filter').element)).toBe(true)
+
+    await openOptionsPage(wrapper, '备份与诊断')
+    expect(visiblePageLabels(wrapper)).toEqual(['备份与诊断'])
+    expect(wrapper.find('#maintain-tab-backup').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#maintain-panel-backup').element)).toBe(false)
+    await openTab(wrapper, '诊断')
+    expect(hiddenByDisplayNone(wrapper.find('#maintain-panel-diag').element)).toBe(false)
+    await openTab(wrapper, '纠错统计')
+    expect(hiddenByDisplayNone(wrapper.find('#maintain-panel-feedback').element)).toBe(false)
+  })
+
+  it('概览空数据优雅显示 0/—，不造数据；最近运行情况给出空态', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const text = normalizeText(wrapper.find('.page[aria-label="概览"]'))
+    expect(text).toMatch(/0\s*段/)
+    expect(text).toContain('—')
+    expect(text).toMatch(/0\s*条/)
+    expect(text).toContain('还没有检测记录')
+    expect(text).toContain('查看诊断')
+  })
+
+  it('概览状态 hero 读取设置、今日跳过/省下时间/今日拦截与最近运行情况', async () => {
+    const today = todayString()
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        adSkipEnabled: true,
+        apiUrl: 'https://chat.example/v1',
+        model: 'm-1',
+        mode: 'local',
+      },
+    })
+    await chrome.storage.local.set({
+      biliHelperAdSkipStats: { date: today, savedSeconds: 115, skippedKeys: ['a', 'b', 'c'] },
+      biliHelperFeatureStats: {
+        adVideoBlocker: { statsDate: today, totalBlocked: 5 },
+        promotedVideoBlocker: { statsDate: today, totalBlocked: 7 },
+      },
+      aiDetectCostLog: [
+        { time: 5, bvid: 'BV5', path: 'none', llmCalls: 0, elapsedMs: 0, ads: 0, skippable: 0 },
+        { time: 4, bvid: 'BV4', path: 'cache', llmCalls: 0, elapsedMs: 10, ads: 2, skippable: 2 },
+        { time: 3, bvid: 'BV3', path: 'llm', llmCalls: 1, inputTokens: 100, outputTokens: 20, elapsedMs: 1000, ads: 0, skippable: 0 },
+        { time: 2, bvid: 'BV2', path: 'llm', llmCalls: 1, inputTokens: 100, outputTokens: 20, elapsedMs: 1000, ads: 0, skippable: 0 },
+        { time: 1, bvid: 'BV1', path: 'llm', llmCalls: 1, inputTokens: 100, outputTokens: 20, elapsedMs: 1000, ads: 1, skippable: 1 },
+      ],
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const page = wrapper.find('.page[aria-label="概览"]')
+    const hero = normalizeText(page.find('.hero'))
+    expect(hero).toContain('已开启，正在后台识别恰饭段')
+    expect(hero).toContain('对话端点已配置')
+    expect(hero).toContain('浏览器直连')
+    expect(hero).toContain('向量端点继承对话端点')
+    expect(hero).toContain('自动跳过置信度 ≥ 0.7')
+    expect(hero).toMatch(/3\s*段/)
+    expect(hero).toMatch(/1\s*分\s*55\s*秒/)
+    expect(hero).toMatch(/12\s*条/)
+
+    const text = normalizeText(page)
+    expect(text).toContain('去广告检测：最近 5 次')
+    expect(text).toContain('3 次调用模型')
+    expect(text).toContain('1 次命中缓存')
+    expect(text).toContain('1 次无字幕/无信号跳过')
+    expect(text).toContain('2 次模型调用确认无广告')
+
+    // 存储里没有向量端点覆盖项 → hero 明说继承关系。
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { embedBaseUrl: 'https://emb.example/v1', embedModel: 'bge-m3' },
+    })
+    const wrapper2 = mount(App)
+    await flushPromises()
+    expect(normalizeText(wrapper2.find('.hero'))).toContain('向量端点已单独配置')
+  })
+
+  it('概览快捷入口与「查看诊断」跳到对应页面与 tab', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await scanShortcut(wrapper, '查看诊断')
+    expect(visiblePageLabels(wrapper)).toEqual(['备份与诊断'])
+    expect(hiddenByDisplayNone(wrapper.find('#maintain-panel-diag').element)).toBe(false)
+
+    await openOptionsPage(wrapper, '概览')
+    await scanShortcut(wrapper, '广告词库')
+    expect(visiblePageLabels(wrapper)).toEqual(['AI 功能'])
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-corpus').element)).toBe(false)
+
+    await openOptionsPage(wrapper, '概览')
+    await scanShortcut(wrapper, '端点与配置方案')
+    expect(visiblePageLabels(wrapper)).toEqual(['服务与方案'])
+
+    await openOptionsPage(wrapper, '概览')
+    await scanShortcut(wrapper, '视频过滤规则')
+    expect(visiblePageLabels(wrapper)).toEqual(['视频体验'])
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-filter').element)).toBe(false)
+  })
+
+  async function scanShortcut(wrapper: ReturnType<typeof mount>, label: string): Promise<void> {
+    const overview = wrapper.find('.page[aria-label="概览"]')
+    const button = overview.findAll('button').find((item) => item.text().includes(label))
+    if (!button) throw new Error(`找不到概览入口：${label}`)
+    await button.trigger('click')
+    await flushPromises()
+  }
+
+  it('概览核心四开关即时写入；AI 功能页内开关写同一份 AiSettings', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const adSkip = wrapper.find('input[aria-label="AI 去广告总开关"]')
+    const panel = wrapper.find('input[aria-label="AI 面板显示总开关"]')
+    const chapter = wrapper.find('input[aria-label="进度条章节标记总开关"]')
+    const pageDark = wrapper.find('input[aria-label="页面深色跟随浏览器总开关"]')
+    expect((adSkip.element as HTMLInputElement).checked).toBe(false)
+    expect((panel.element as HTMLInputElement).checked).toBe(true)
+    expect((chapter.element as HTMLInputElement).checked).toBe(true)
+    expect((pageDark.element as HTMLInputElement).checked).toBe(false)
+
+    await adSkip.setValue(true)
+    await flushPromises()
+    expect((await storedSettings()).adSkipEnabled).toBe(true)
+    expect(normalizeText(wrapper.find('.page[aria-label="概览"]'))).toContain('已生效')
+
+    await panel.setValue(false)
+    await flushPromises()
+    expect((await storedSettings()).panelEnabled).toBe(false)
+
+    await chapter.setValue(false)
+    await flushPromises()
+    expect((await storedSettings()).chapterMarksEnabled).toBe(false)
+
+    await pageDark.setValue(true)
+    await flushPromises()
+    const stored = (await chrome.storage.local.get('biliHelperFeatures')) as {
+      biliHelperFeatures?: { pageDarkFollow?: { enabled?: boolean } }
+    }
+    expect(stored.biliHelperFeatures?.pageDarkFollow?.enabled).toBe(true)
+
+    // 概览改的功能开关，视频体验-功能增强里的同一开关即时同步。
+    await openOptionsPage(wrapper, '视频体验')
+    await openTab(wrapper, '功能增强')
+    expect(
+      (wrapper.find('input[aria-label="页面深色跟随浏览器开关"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(true)
+
+    // AI 功能页内的同类开关与概览共用表单状态，改一处即时写回同一存储。
+    await openOptionsPage(wrapper, 'AI 功能')
+    const adSkip2 = wrapper.find('input[aria-label="AI 去广告开关"]')
+    await adSkip2.setValue(false)
+    await flushPromises()
+    expect((await storedSettings()).adSkipEnabled).toBe(false)
+
+    await openTab(wrapper, '总结与提问')
+    const panel2 = wrapper.find('input[aria-label="AI 面板显示开关"]')
+    await panel2.setValue(true)
+    await flushPromises()
+    expect((await storedSettings()).panelEnabled).toBe(true)
+  })
+
+  it('开关写失败可见并回滚：AiSettings 与 pageDarkFollow 都不留假象', async () => {
+    await chrome.storage.sync.set({ aiAssistantSettings: { adSkipEnabled: true } })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const syncSet = chrome.storage.sync.set as unknown as ReturnType<typeof vi.fn>
+    syncSet.mockRejectedValueOnce(new Error('quota exceeded'))
+    const adSkip = wrapper.find('input[aria-label="AI 去广告总开关"]')
+    await adSkip.setValue(false)
+    await flushPromises()
+
+    expect((adSkip.element as HTMLInputElement).checked).toBe(true)
+    expect((await storedSettings()).adSkipEnabled).toBe(true)
+    const fail = wrapper.find('.page[aria-label="概览"] .feedback.fail')
+    expect(fail.exists()).toBe(true)
+    expect(fail.text()).toContain('写入失败')
+
+    const localSet = chrome.storage.local.set as unknown as ReturnType<typeof vi.fn>
+    localSet.mockRejectedValueOnce(new Error('quota exceeded'))
+    const pageDark = wrapper.find('input[aria-label="页面深色跟随浏览器总开关"]')
+    await pageDark.setValue(true)
+    await flushPromises()
+
+    expect((pageDark.element as HTMLInputElement).checked).toBe(false)
+    const features = (await chrome.storage.local.get('biliHelperFeatures')) as Record<string, unknown>
+    expect(features.biliHelperFeatures).toBeUndefined()
+    expect(wrapper.find('.page[aria-label="概览"] .feedback.fail').text()).toContain('保存失败')
+  })
+
+  it('AI 功能去广告 tab「管理端点」跳到服务与方案并展开高级区；面板 tab 可回服务页', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    await openOptionsPage(wrapper, 'AI 功能')
+
+    const manage = wrapper
+      .find('#aifeature-panel-ad')
+      .findAll('button')
+      .find((item) => item.text() === '管理端点')
+    expect(manage?.exists()).toBe(true)
+    await manage!.trigger('click')
+    await flushPromises()
+
+    expect(visiblePageLabels(wrapper)).toEqual(['服务与方案'])
+    expect(wrapper.find('button[aria-controls="advanced-embed"]').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('button[aria-controls="advanced-detect"]').attributes('aria-expanded')).toBe('true')
+    expect((wrapper.find('#advanced-embed').element as HTMLElement).style.display).not.toBe('none')
+    expect((wrapper.find('#advanced-detect').element as HTMLElement).style.display).not.toBe('none')
+
+    await openOptionsPage(wrapper, 'AI 功能')
+    await openTab(wrapper, '总结与提问')
+    await wrapper
+      .find('#aifeature-panel-panel')
+      .findAll('button')
+      .find((item) => item.text() === '去服务与方案')!
+      .trigger('click')
+    await flushPromises()
+    expect(visiblePageLabels(wrapper)).toEqual(['服务与方案'])
+  })
+
+  it('视频体验两 tab 与备份与诊断三 tab 的控件全部可达', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await openOptionsPage(wrapper, '视频体验')
+    expect(wrapper.findAll('#video-panel-filter [role="tab"]').length).toBe(0)
+    expect(hiddenByDisplayNone(wrapper.find('input[aria-label="视频筛选开关"]').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('input[aria-label="广告视频开关"]').element)).toBe(false)
+    expect(
+      wrapper
+        .find('#video-panel-filter')
+        .findAll('button')
+        .some((item) => item.text().includes('拦截明细')),
+    ).toBe(true)
+    expect(hiddenByDisplayNone(wrapper.find('input[aria-label="无级倍速开关"]').element)).toBe(true)
+
+    await openTab(wrapper, '功能增强')
+    expect(hiddenByDisplayNone(wrapper.find('input[aria-label="无级倍速开关"]').element)).toBe(false)
+    expect(hiddenByDisplayNone(wrapper.find('input[aria-label="评论 IP 归属开关"]').element)).toBe(false)
+    expect(
+      hiddenByDisplayNone(wrapper.find('input[aria-label="页面深色跟随浏览器开关"]').element),
+    ).toBe(false)
+
+    // 页签切走后从快捷入口回来仍应落在过滤视频 tab（受控 group-id 与内部 tab 同步）。
+    await openOptionsPage(wrapper, '概览')
+    await scanShortcut(wrapper, '视频过滤规则')
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-filter').element)).toBe(false)
+
+    await openOptionsPage(wrapper, '备份与诊断')
+    const backup = wrapper.find('#maintain-panel-backup')
+    expect(hiddenByDisplayNone(backup.element)).toBe(false)
+    expect(
+      backup.findAll('button').some((item) => item.text().includes('导出备份')),
+    ).toBe(true)
+    expect(
+      backup.findAll('button').some((item) => item.text().includes('导入备份')),
+    ).toBe(true)
+    expect(wrapper.find('textarea[aria-label="备份内容"]').exists()).toBe(true)
+
+    await openTab(wrapper, '诊断')
+    const diag = wrapper.find('#maintain-panel-diag')
+    expect(hiddenByDisplayNone(diag.element)).toBe(false)
+    expect(diag.findAll('button').some((item) => item.text().includes('打开控制台'))).toBe(true)
+    expect(diag.findAll('button').some((item) => item.text().includes('清空失败记录'))).toBe(true)
+
+    await openTab(wrapper, '纠错统计')
+    const feedback = wrapper.find('#maintain-panel-feedback')
+    expect(hiddenByDisplayNone(feedback.element)).toBe(false)
+    expect(feedback.find('[aria-label="清空纠错记录"]').exists()).toBe(true)
+  })
+
+  it('不再出现旧的重复 status-chips：页头只留相关单个状态，概览 hero 承接总览', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'https://chat.example/v1', model: 'm-1' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.findAll('.status-chips')).toHaveLength(0)
+    expect(wrapper.findAll('.status-chip')).toHaveLength(0)
+    for (const page of wrapper.findAll('.page')) {
+      expect(page.findAll('.page-head .head-badge').length).toBeLessThanOrEqual(1)
+    }
+    expect(wrapper.find('.page[aria-label="概览"] .head-badge').exists()).toBe(true)
+    expect(wrapper.find('.page[aria-label="服务与方案"] .head-badge').text()).toContain('端点已配置')
+    expect(wrapper.find('.page[aria-label="AI 功能"] .head-badge').exists()).toBe(false)
+    expect(wrapper.find('.page[aria-label="视频体验"] .head-badge').exists()).toBe(false)
+    expect(wrapper.find('.page[aria-label="备份与诊断"] .head-badge').exists()).toBe(false)
+    expect(wrapper.findAll('.hero .hero-meta .pill').length).toBeGreaterThan(1)
+  })
+
+  it('页签支持方向键切换（ARIA tabs 键盘可达）', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    await openOptionsPage(wrapper, 'AI 功能')
+
+    await wrapper.find('#aifeature-tab-ad').trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(wrapper.find('#aifeature-tab-panel').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#aifeature-panel-panel').element)).toBe(false)
+
+    await wrapper.find('#aifeature-tab-panel').trigger('keydown', { key: 'End' })
+    await flushPromises()
+    expect(wrapper.find('#aifeature-tab-corpus').attributes('aria-selected')).toBe('true')
+
+    await openOptionsPage(wrapper, '视频体验')
+    await wrapper.find('#video-tab-filter').trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(wrapper.find('#video-tab-enhance').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#video-panel-enhance').element)).toBe(false)
+
+    await openOptionsPage(wrapper, '备份与诊断')
+    await wrapper.find('#maintain-tab-backup').trigger('keydown', { key: 'ArrowLeft' })
+    await flushPromises()
+    expect(wrapper.find('#maintain-tab-feedback').attributes('aria-selected')).toBe('true')
+    expect(hiddenByDisplayNone(wrapper.find('#maintain-panel-feedback').element)).toBe(false)
+  })
+
+  it('应用方案后再新建并取消：底栏显示取消反馈，不被旧方案提示盖住', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'https://old.example/v1', model: 'm-old' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+    await openOptionsPage(wrapper, '服务与方案')
+
+    await wrapper.find('button[aria-label="新建方案"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('input[aria-label="方案名称"]').setValue('方案甲')
+    await chatField(wrapper, 'input[type="url"]').setValue('https://p.example/v1')
+    await wrapper.find('input[aria-label="对话模型"]').setValue('m-p')
+    await wrapper.find('button[aria-label="存为方案"]').trigger('click')
+    await flushPromises()
+    await findButton(wrapper, '应用').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.actions .feedback.ok').text()).toContain('方案已应用并保存')
+
+    await wrapper.find('button[aria-label="新建方案"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('button[aria-label="取消新建方案"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.actions .feedback.warn').text()).toContain('已取消新建')
   })
 })
