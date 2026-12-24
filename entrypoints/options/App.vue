@@ -680,13 +680,32 @@ const draftHint = ref<Feedback | null>(null)
 const overwritesExisting = computed(
   () => profiles.value.some((profile) => profile.name === profileName.value.trim()),
 )
+type ProfileDraftField =
+  | 'apiUrl'
+  | 'apiKey'
+  | 'model'
+  | 'apiFormat'
+  | 'embedBaseUrl'
+  | 'embedKey'
+  | 'embedModel'
+  | 'detectApiUrl'
+  | 'detectApiKey'
+  | 'detectModel'
+  | 'detectApiFormat'
+  | 'mode'
+  | 'serverBaseUrl'
+  | 'serverToken'
+
+/** 草稿前快照：14 个连接相关字段 + 回退意愿（运行模式的 auto/server 由它参与决定）。 */
+type ProfileDraftBackup = Pick<FormModel, ProfileDraftField> & { fallbackWanted: boolean }
+
 /**
  * 进入新建模式前的表格内容：取消/存完后原样写回，不丢用户正在改的配置。
- * 只备份被清空的那几个字段——总开关等其它页的即时开关不受建方案影响（它们直接写存储）。
+ * 草稿期间向量端点、运行模式、服务器与去广告端点仍可编辑（前面清空的只有对话端点表），
+ * 这些字段也要备份，否则草稿改动会在取消/存完后残留回主表单。
+ * 总开关等其它页的即时开关直接写存储，不受建方案影响，不在备份内。
  */
-const profileDraftBackup = ref<
-  Pick<FormModel, 'apiUrl' | 'apiKey' | 'model' | 'apiFormat'> | null
->(null)
+const profileDraftBackup = ref<ProfileDraftBackup | null>(null)
 
 async function loadProfiles(): Promise<void> {
   profiles.value = await readAiProfiles()
@@ -700,6 +719,17 @@ function startProfileDraft(): void {
     apiKey: form.apiKey,
     model: form.model,
     apiFormat: form.apiFormat,
+    embedBaseUrl: form.embedBaseUrl,
+    embedKey: form.embedKey,
+    embedModel: form.embedModel,
+    detectApiUrl: form.detectApiUrl,
+    detectApiKey: form.detectApiKey,
+    detectModel: form.detectModel,
+    detectApiFormat: form.detectApiFormat,
+    mode: form.mode,
+    serverBaseUrl: form.serverBaseUrl,
+    serverToken: form.serverToken,
+    fallbackWanted: fallbackWanted.value,
   }
   form.apiUrl = ''
   form.apiKey = ''
@@ -722,6 +752,17 @@ function restoreProfileDraft(): void {
     form.apiKey = backup.apiKey
     form.model = backup.model
     form.apiFormat = backup.apiFormat
+    form.embedBaseUrl = backup.embedBaseUrl
+    form.embedKey = backup.embedKey
+    form.embedModel = backup.embedModel
+    form.detectApiUrl = backup.detectApiUrl
+    form.detectApiKey = backup.detectApiKey
+    form.detectModel = backup.detectModel
+    form.detectApiFormat = backup.detectApiFormat
+    form.mode = backup.mode
+    form.serverBaseUrl = backup.serverBaseUrl
+    form.serverToken = backup.serverToken
+    fallbackWanted.value = backup.fallbackWanted
   }
   profileDraftBackup.value = null
   creatingProfile.value = false
@@ -734,8 +775,8 @@ function cancelProfileDraft(): void {
 }
 
 /**
- * 存为方案：快照取这张表此刻填的值。
- * 这张表里没有的字段（向量端点、服务器转发）沿用当前设置——用户没看见的东西不静默改动。
+ * 存为方案：快照取当前表单的 10 个方案字段（含草稿期间在去广告识别页改的
+ * 向量端点与运行模式/服务器）；去广告专用端点不属于方案，随后与其他字段一起恢复草稿前值。
  */
 async function saveProfileAsDraft(): Promise<void> {
   const name = profileName.value.trim()
@@ -1288,7 +1329,7 @@ onMounted(loadFeedbackStats)
                 </button>
               </div>
               <p v-if="creatingProfile" class="field-hint">
-                正在新建方案：下面这张表已清空，填完点下方「存为方案」。向量端点与服务器转发沿用当前设置。
+                正在新建方案：下面这张表已清空，填完点下方「存为方案」。向量端点 / 运行模式 / 服务器默认沿用当前设置，可在对应页修改（属于本方案草稿）；去广告专用端点不属于方案。
               </p>
               <p v-if="creatingProfile && overwritesExisting" class="field-hint profile-warn">
                 已有同名方案，存下来会覆盖它。
@@ -1479,17 +1520,6 @@ onMounted(loadFeedbackStats)
                 <span>{{ profileHint.text }}</span>
               </div>
             </section>
-
-        <div class="actions">
-          <button v-if="!creatingProfile" type="button" class="primary" @click="save">保存设置</button>
-          <button v-else type="button" class="primary" aria-label="存为方案" @click="saveProfileAsDraft">
-            存为方案
-          </button>
-          <span v-if="saveHint" class="field-hint" aria-live="polite">{{ saveHint }}</span>
-          <span class="actions-note">
-            {{ creatingProfile ? '新建方案模式：点「存为方案」只存方案，不改正在用的配置' : '本页改动需点「保存设置」；其它页的开关都是即时生效的' }}
-          </span>
-        </div>
 
       </section>
 
@@ -1774,6 +1804,20 @@ onMounted(loadFeedbackStats)
             </div>
           </section>
       </section>
+
+      <div
+        v-show="active === 'connect' || active === 'detect'"
+        class="actions"
+      >
+        <button v-if="!creatingProfile" type="button" class="primary" @click="save">保存设置</button>
+        <button v-else type="button" class="primary" aria-label="存为方案" @click="saveProfileAsDraft">
+          存为方案
+        </button>
+        <span v-if="saveHint" class="field-hint" aria-live="polite">{{ saveHint }}</span>
+        <span class="actions-note">
+          {{ creatingProfile ? '新建方案模式：点「存为方案」只存方案，不改正在用的配置' : '本页改动需点「保存设置」；其它页的开关都是即时生效的' }}
+        </span>
+      </div>
 
       <section v-show="active === 'corpus'" class="page" aria-label="广告词库">
         <header class="content-head">
@@ -3093,7 +3137,7 @@ button {
   font-size: 11px;
 }
 
-/* 保存条吸底：连接页表单长，保存入口不该只在最底部（其它页无未保存表单，不出现）。 */
+/* 保存条吸底：连接 / 去广告识别两页共用，保存入口不该只在最底部（其它页无未保存表单，不出现）。 */
 .actions {
   position: sticky;
   bottom: 0;

@@ -44,12 +44,13 @@ function findButton(wrapper: ReturnType<typeof mount>, text: string) {
 }
 
 /**
- * 连接页的「保存设置」：v-show 下八页都在 DOM 里，按页定位而非依赖文档顺序。
- * 建方案模式下底栏主按钮会换成「存为方案」（同样带 .primary），所以还要按文案挑准。
+ * 共用保存条（连接页与去广告识别页同一元素）：v-show 下八页都在 DOM 里，
+ * 不再按页作用域定位。建方案模式下底栏主按钮会换成「存为方案」（同样带 .primary），
+ * 所以还要按文案挑准。
  */
 function saveSettingsButton(wrapper: ReturnType<typeof mount>) {
   const button = wrapper
-    .findAll('.page[aria-label="连接"] .actions button.primary')
+    .findAll('.actions button.primary')
     .find((item) => item.text().includes('保存设置'))
   if (!button) throw new Error('找不到「保存设置」按钮')
   return button
@@ -58,8 +59,27 @@ function saveSettingsButton(wrapper: ReturnType<typeof mount>) {
 /** 「保存设置」在不在（建方案模式下它被换成「存为方案」）。 */
 function hasSaveSettingsButton(wrapper: ReturnType<typeof mount>): boolean {
   return wrapper
-    .findAll('.page[aria-label="连接"] .actions button.primary')
+    .findAll('.actions button.primary')
     .some((item) => item.text().includes('保存设置'))
+}
+
+/** 点侧栏切到指定聚焦页（v-show 切页不丢已填表单）。 */
+async function openOptionsPage(wrapper: ReturnType<typeof mount>, label: string): Promise<void> {
+  const nav = wrapper.findAll('button.sidebar-item').find((item) => item.text() === label)
+  if (!nav) throw new Error(`找不到页面：${label}`)
+  await nav.trigger('click')
+  await flushPromises()
+}
+
+/**
+ * v-show 靠内联 display:none 隐藏；happy-dom 的 isVisible() 不可靠，
+ * 沿祖先链查有没有 display:none，判断元素是否真的不可见。
+ */
+function hiddenByDisplayNone(el: Element): boolean {
+  for (let node: Element | null = el; node !== null; node = node.parentElement) {
+    if ((node as HTMLElement).style?.display === 'none') return true
+  }
+  return false
 }
 
 /**
@@ -68,6 +88,25 @@ function hasSaveSettingsButton(wrapper: ReturnType<typeof mount>): boolean {
  */
 function chatField(wrapper: ReturnType<typeof mount>, selector: string) {
   return wrapper.find(`.page[aria-label="连接"] .chat-endpoint-card ${selector}`)
+}
+
+/** 去广告识别页「向量端点」折叠区（#advanced-embed）内的字段。 */
+function embedField(wrapper: ReturnType<typeof mount>, selector: string) {
+  return wrapper.find(`#advanced-embed ${selector}`)
+}
+
+/** 去广告识别页「去广告专用端点」折叠区（#advanced-detect）内的字段。 */
+function detectField(wrapper: ReturnType<typeof mount>, selector: string) {
+  return wrapper.find(`#advanced-detect ${selector}`)
+}
+
+/** 去广告专用端点的模型输入框（模板里是没有 type 属性的普通输入框）。 */
+function detectModelField(wrapper: ReturnType<typeof mount>) {
+  const input = wrapper
+    .findAll('#advanced-detect input')
+    .find((item) => item.attributes('type') === undefined)
+  if (!input) throw new Error('找不到去广告端点模型输入框')
+  return input
 }
 
 async function storedSettings(): Promise<AiSettings> {
@@ -1418,6 +1457,299 @@ describe('配置方案（新建方案 / 应用）', () => {
     expect(saveDraftButton(wrapper).exists()).toBe(false)
     expect(saveSettingsButton(wrapper).exists()).toBe(true)
     expect((await storedSettings()).apiUrl).toBe('https://new.example/v1')
+  })
+
+  it('去广告识别页新建方案：底栏显示「存为方案」，存完方案含向量端点且主表单与存储恢复草稿前值', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        apiUrl: 'https://old.example/v1',
+        apiKey: 'k-old',
+        model: 'm-old',
+        embedBaseUrl: 'https://emb-old.example/v1',
+        embedKey: 'k-emb-old',
+        embedModel: 'm-emb-old',
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await fillDraft(wrapper, {
+      name: '带向量方案',
+      apiUrl: 'https://new.example/v1',
+      model: 'm-new',
+      apiKey: 'k-new',
+    })
+
+    await openOptionsPage(wrapper, '去广告识别')
+    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
+    expect(saveDraftButton(wrapper).exists()).toBe(true)
+    expect(hasSaveSettingsButton(wrapper)).toBe(false)
+
+    await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
+    await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
+    await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
+    await wrapper.find('input[aria-label="嵌入模型"]').setValue('m-emb-new')
+
+    await saveDraftButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const storedProfiles = await chrome.storage.sync.get('aiAssistantProfiles')
+    const list = storedProfiles.aiAssistantProfiles as {
+      name: string
+      settings: Record<string, unknown>
+    }[]
+    expect(list).toHaveLength(1)
+    expect(list[0]!.name).toBe('带向量方案')
+    expect(list[0]!.settings).toMatchObject({
+      apiUrl: 'https://new.example/v1',
+      apiKey: 'k-new',
+      model: 'm-new',
+      embedBaseUrl: 'https://emb-new.example/v1',
+      embedKey: 'k-emb-new',
+      embedModel: 'm-emb-new',
+    })
+    expect(list[0]!.settings).not.toHaveProperty('detectApiUrl')
+
+    // 主表单恢复草稿前值；主设置存储一个字节不动。
+    expect(inputValue(chatField(wrapper, 'input[type="url"]').element)).toBe('https://old.example/v1')
+    expect(inputValue(wrapper.find('input[aria-label="对话模型"]').element)).toBe('m-old')
+    expect(inputValue(embedField(wrapper, 'input[type="url"]').element)).toBe('https://emb-old.example/v1')
+    expect(inputValue(embedField(wrapper, 'input[type="password"]').element)).toBe('k-emb-old')
+    expect(inputValue(wrapper.find('input[aria-label="嵌入模型"]').element)).toBe('m-emb-old')
+    expect((await storedSettings()).embedKey).toBe('k-emb-old')
+  })
+
+  it('新建方案期间改向量端点、去广告端点、运行模式与服务器，取消后全部恢复且存储不变', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        apiUrl: 'https://old.example/v1',
+        apiKey: 'k-old',
+        model: 'm-old',
+        apiFormat: 'openai',
+        embedBaseUrl: 'https://emb-old.example/v1',
+        embedKey: 'k-emb-old',
+        embedModel: 'm-emb-old',
+        detectApiUrl: 'https://det-old.example/v1',
+        detectApiKey: 'k-det-old',
+        detectModel: 'm-det-old',
+        detectApiFormat: 'openai',
+        mode: 'auto',
+        serverBaseUrl: 'https://srv-old.example',
+        serverToken: 'tok-old',
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await fillDraft(wrapper, {
+      name: '取消方案',
+      apiUrl: 'https://new.example/v1',
+      model: 'm-new',
+      apiKey: 'k-new',
+    })
+
+    await openOptionsPage(wrapper, '去广告识别')
+    await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
+    await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
+    await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
+    await wrapper.find('input[aria-label="嵌入模型"]').setValue('m-emb-new')
+
+    await wrapper.find('button[aria-controls="advanced-detect"]').trigger('click')
+    await detectField(wrapper, 'input[type="url"]').setValue('https://det-new.example/v1')
+    await detectField(wrapper, 'input[type="password"]').setValue('k-det-new')
+    await detectModelField(wrapper).setValue('m-det-new')
+    await detectField(wrapper, 'select').setValue('anthropic')
+
+    // 运行模式与服务器字段也在草稿期间改掉：先换地址/令牌，再关回退、关服务器。
+    await openOptionsPage(wrapper, '连接')
+    await wrapper.find(`input[placeholder="${SERVER_URL_PLACEHOLDER}"]`).setValue('https://srv-new.example')
+    await wrapper.find('input[placeholder="可留空"]').setValue('tok-new')
+    await wrapper.find('input[aria-label="服务器失败时回退直连"]').setValue(false)
+    await wrapper.find('input[aria-label="使用自己的服务器"]').setValue(false)
+
+    await wrapper.find('button[aria-label="取消新建方案"]').trigger('click')
+    await flushPromises()
+
+    // 对话 / 向量 / 去广告 / 模式 / 服务器全部回到草稿前。
+    expect(inputValue(chatField(wrapper, 'input[type="url"]').element)).toBe('https://old.example/v1')
+    expect(inputValue(chatField(wrapper, 'input[type="password"]').element)).toBe('k-old')
+    expect(inputValue(wrapper.find('input[aria-label="对话模型"]').element)).toBe('m-old')
+    expect(inputValue(embedField(wrapper, 'input[type="url"]').element)).toBe('https://emb-old.example/v1')
+    expect(inputValue(embedField(wrapper, 'input[type="password"]').element)).toBe('k-emb-old')
+    expect(inputValue(wrapper.find('input[aria-label="嵌入模型"]').element)).toBe('m-emb-old')
+    expect(inputValue(detectField(wrapper, 'input[type="url"]').element)).toBe('https://det-old.example/v1')
+    expect(inputValue(detectField(wrapper, 'input[type="password"]').element)).toBe('k-det-old')
+    expect(inputValue(detectModelField(wrapper).element)).toBe('m-det-old')
+    expect(inputValue(detectField(wrapper, 'select').element)).toBe('openai')
+    // mode=auto 与回退意愿都恢复：服务器开关与回退勾都回来。
+    expect(
+      (wrapper.find('input[aria-label="使用自己的服务器"]').element as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(
+      (wrapper.find('input[aria-label="服务器失败时回退直连"]').element as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(
+      inputValue(wrapper.find(`input[placeholder="${SERVER_URL_PLACEHOLDER}"]`).element),
+    ).toBe('https://srv-old.example')
+    expect(inputValue(wrapper.find('input[placeholder="可留空"]').element)).toBe('tok-old')
+
+    const stored = await storedSettings()
+    expect(stored).toMatchObject({
+      apiUrl: 'https://old.example/v1',
+      embedBaseUrl: 'https://emb-old.example/v1',
+      detectApiUrl: 'https://det-old.example/v1',
+      mode: 'auto',
+      serverBaseUrl: 'https://srv-old.example',
+    })
+  })
+
+  it('存为方案：快照收录向量端点与运行模式/服务器新值，去广告端点不入快照且存完全部复原', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        apiUrl: 'https://old.example/v1',
+        apiKey: 'k-old',
+        model: 'm-old',
+        apiFormat: 'openai',
+        embedBaseUrl: 'https://emb-old.example/v1',
+        embedKey: 'k-emb-old',
+        embedModel: 'm-emb-old',
+        detectApiUrl: 'https://det-old.example/v1',
+        detectApiKey: 'k-det-old',
+        detectModel: 'm-det-old',
+        detectApiFormat: 'openai',
+        mode: 'server',
+        serverBaseUrl: 'https://srv-old.example',
+        serverToken: 'tok-old',
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await fillDraft(wrapper, {
+      name: '全字段方案',
+      apiUrl: 'https://new.example/v1',
+      model: 'm-new',
+      apiKey: 'k-new',
+    })
+
+    // 草稿期间改服务器地址/令牌并打开回退 → mode 变 auto。
+    await wrapper.find(`input[placeholder="${SERVER_URL_PLACEHOLDER}"]`).setValue('https://srv-new.example')
+    await wrapper.find('input[placeholder="可留空"]').setValue('tok-new')
+    await wrapper.find('input[aria-label="服务器失败时回退直连"]').setValue(true)
+
+    await openOptionsPage(wrapper, '去广告识别')
+    await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
+    await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
+    await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
+    await wrapper.find('input[aria-label="嵌入模型"]').setValue('m-emb-new')
+
+    await wrapper.find('button[aria-controls="advanced-detect"]').trigger('click')
+    await detectField(wrapper, 'input[type="url"]').setValue('https://det-new.example/v1')
+    await detectField(wrapper, 'input[type="password"]').setValue('k-det-new')
+    await detectModelField(wrapper).setValue('m-det-new')
+    await detectField(wrapper, 'select').setValue('anthropic')
+
+    await saveDraftButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const storedProfiles = await chrome.storage.sync.get('aiAssistantProfiles')
+    const list = storedProfiles.aiAssistantProfiles as {
+      name: string
+      settings: Record<string, unknown>
+    }[]
+    expect(list).toHaveLength(1)
+    // 快照只含 10 个方案字段：去广告专用端点 4 项不入方案。
+    expect(Object.keys(list[0]!.settings).sort()).toEqual([
+      'apiFormat',
+      'apiKey',
+      'apiUrl',
+      'embedBaseUrl',
+      'embedKey',
+      'embedModel',
+      'mode',
+      'model',
+      'serverBaseUrl',
+      'serverToken',
+    ])
+    expect(list[0]!.settings).toMatchObject({
+      apiUrl: 'https://new.example/v1',
+      apiKey: 'k-new',
+      model: 'm-new',
+      apiFormat: 'openai',
+      embedBaseUrl: 'https://emb-new.example/v1',
+      embedKey: 'k-emb-new',
+      embedModel: 'm-emb-new',
+      mode: 'auto',
+      serverBaseUrl: 'https://srv-new.example',
+      serverToken: 'tok-new',
+    })
+
+    // 主表单全部恢复草稿前（含不入方案的去广告端点），主设置存储不变。
+    expect(inputValue(chatField(wrapper, 'input[type="url"]').element)).toBe('https://old.example/v1')
+    expect(inputValue(embedField(wrapper, 'input[type="url"]').element)).toBe('https://emb-old.example/v1')
+    expect(inputValue(detectField(wrapper, 'input[type="url"]').element)).toBe('https://det-old.example/v1')
+    expect(inputValue(detectField(wrapper, 'input[type="password"]').element)).toBe('k-det-old')
+    expect(inputValue(detectModelField(wrapper).element)).toBe('m-det-old')
+    expect(inputValue(detectField(wrapper, 'select').element)).toBe('openai')
+    expect(
+      (wrapper.find('input[aria-label="使用自己的服务器"]').element as HTMLInputElement).checked,
+    ).toBe(true)
+    expect(
+      (wrapper.find('input[aria-label="服务器失败时回退直连"]').element as HTMLInputElement).checked,
+    ).toBe(false)
+    expect(
+      inputValue(wrapper.find(`input[placeholder="${SERVER_URL_PLACEHOLDER}"]`).element),
+    ).toBe('https://srv-old.example')
+    expect(inputValue(wrapper.find('input[placeholder="可留空"]').element)).toBe('tok-old')
+
+    const stored = await storedSettings()
+    expect(stored.embedBaseUrl).toBe('https://emb-old.example/v1')
+    expect(stored.mode).toBe('server')
+    expect(stored.detectApiUrl).toBe('https://det-old.example/v1')
+  })
+})
+
+describe('去广告识别页共用保存条', () => {
+  it('去广告识别页显示「保存设置」，改向量端点后直接保存写回 storage；其它页保持隐藏', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: {
+        apiUrl: 'https://chat.example/v1',
+        model: 'm-chat',
+        apiKey: 'k-chat',
+        embedBaseUrl: 'https://emb-old.example/v1',
+        embedKey: 'k-emb-old',
+        embedModel: 'm-emb-old',
+      },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // 单个共用保存条：连接页默认可见。
+    expect(wrapper.findAll('.actions')).toHaveLength(1)
+    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
+
+    await openOptionsPage(wrapper, '去广告识别')
+    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(false)
+    expect(saveSettingsButton(wrapper).text()).toContain('保存设置')
+
+    // 非连接/去广告识别页：共用保存条隐藏。
+    await openOptionsPage(wrapper, '总开关')
+    expect(hiddenByDisplayNone(wrapper.find('.actions').element)).toBe(true)
+
+    await openOptionsPage(wrapper, '去广告识别')
+    await wrapper.find('button[aria-controls="advanced-embed"]').trigger('click')
+    await embedField(wrapper, 'input[type="url"]').setValue('https://emb-new.example/v1')
+    await embedField(wrapper, 'input[type="password"]').setValue('k-emb-new')
+    await wrapper.find('input[aria-label="嵌入模型"]').setValue('m-emb-new')
+
+    await saveSettingsButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const stored = await storedSettings()
+    expect(stored.embedBaseUrl).toBe('https://emb-new.example/v1')
+    expect(stored.embedKey).toBe('k-emb-new')
+    expect(stored.embedModel).toBe('m-emb-new')
+    expect(wrapper.find('.actions .field-hint').text()).toBe('已保存')
   })
 })
 
