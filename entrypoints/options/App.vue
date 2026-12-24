@@ -676,6 +676,11 @@ const creatingProfile = ref(false)
 const profileName = ref('')
 /** 新建方案区的反馈（校验失败 / 存好 / 取消）。 */
 const draftHint = ref<Feedback | null>(null)
+/** 去广告识别页共用保存条的反馈：该页没有方案卡，草稿校验/存好结果必须在这里可见。 */
+const actionsFeedback = computed<Feedback | null>(() => {
+  if (active.value !== 'detect') return null
+  return creatingProfile.value ? draftHint.value : profileHint.value
+})
 /** 方案名与已有方案重名：提示会覆盖，避免以为存成了两个。 */
 const overwritesExisting = computed(
   () => profiles.value.some((profile) => profile.name === profileName.value.trim()),
@@ -1814,6 +1819,17 @@ onMounted(loadFeedbackStats)
           存为方案
         </button>
         <span v-if="saveHint" class="field-hint" aria-live="polite">{{ saveHint }}</span>
+        <div
+          v-if="actionsFeedback"
+          class="feedback"
+          :class="actionsFeedback.kind"
+          aria-live="polite"
+        >
+          <span class="badge" aria-hidden="true">
+            {{ actionsFeedback.kind === 'ok' ? '✓' : actionsFeedback.kind === 'warn' ? '!' : '✕' }}
+          </span>
+          <span>{{ actionsFeedback.text }}</span>
+        </div>
         <span class="actions-note">
           {{ creatingProfile ? '新建方案模式：点「存为方案」只存方案，不改正在用的配置' : '本页改动需点「保存设置」；其它页的开关都是即时生效的' }}
         </span>
@@ -3149,6 +3165,10 @@ button {
   padding: 12px 0 16px;
   background: linear-gradient(to top, var(--bh-page-to) 62%, transparent);
   backdrop-filter: blur(6px);
+}
+
+.actions .feedback {
+  margin-top: 0;
 }
 
 .actions-note {

@@ -1465,11 +1465,23 @@ describe('配置方案（新建方案 / 应用）', () => {
         apiUrl: 'https://old.example/v1',
         apiKey: 'k-old',
         model: 'm-old',
+        apiFormat: 'openai',
         embedBaseUrl: 'https://emb-old.example/v1',
         embedKey: 'k-emb-old',
         embedModel: 'm-emb-old',
+        detectApiUrl: 'https://det-old.example/v1',
+        detectApiKey: 'k-det-old',
+        detectModel: 'm-det-old',
+        detectApiFormat: 'openai',
+        mode: 'server',
+        serverBaseUrl: 'https://srv-old.example',
+        serverToken: 'tok-old',
+        adSkipEnabled: true,
+        panelEnabled: false,
+        chapterMarksEnabled: true,
       },
     })
+    const beforeStorage = await storedSettings()
     const wrapper = mount(App)
     await flushPromises()
 
@@ -1510,13 +1522,44 @@ describe('配置方案（新建方案 / 应用）', () => {
     })
     expect(list[0]!.settings).not.toHaveProperty('detectApiUrl')
 
-    // 主表单恢复草稿前值；主设置存储一个字节不动。
+    // 去广告识别页底栏给出可见的成功反馈。
+    const feedback = wrapper.find('.actions .feedback.ok')
+    expect(feedback.exists()).toBe(true)
+    expect(hiddenByDisplayNone(feedback.element)).toBe(false)
+    expect(feedback.text()).toContain('方案「带向量方案」已保存')
+
+    // 主表单恢复草稿前值；主设置存储全字段一个字节不动。
     expect(inputValue(chatField(wrapper, 'input[type="url"]').element)).toBe('https://old.example/v1')
+    expect(inputValue(chatField(wrapper, 'input[type="password"]').element)).toBe('k-old')
     expect(inputValue(wrapper.find('input[aria-label="对话模型"]').element)).toBe('m-old')
     expect(inputValue(embedField(wrapper, 'input[type="url"]').element)).toBe('https://emb-old.example/v1')
     expect(inputValue(embedField(wrapper, 'input[type="password"]').element)).toBe('k-emb-old')
     expect(inputValue(wrapper.find('input[aria-label="嵌入模型"]').element)).toBe('m-emb-old')
-    expect((await storedSettings()).embedKey).toBe('k-emb-old')
+    expect(await storedSettings()).toEqual(beforeStorage)
+  })
+
+  it('去广告识别页新建方案：校验失败在底栏可见，连接页不重复渲染', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await startDraftButton(wrapper).trigger('click')
+    await flushPromises()
+
+    // 连接页仍由对话端点卡内反馈承担，底栏不重复渲染。
+    await saveDraftButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.actions .feedback').exists()).toBe(false)
+    expect(wrapper.find('.page[aria-label="连接"] .feedback.fail').text()).toContain('先给方案起个名字')
+
+    await openOptionsPage(wrapper, '去广告识别')
+    await saveDraftButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const feedback = wrapper.find('.actions .feedback.fail')
+    expect(feedback.exists()).toBe(true)
+    expect(hiddenByDisplayNone(feedback.element)).toBe(false)
+    expect(feedback.text()).toContain('先给方案起个名字')
+    expect(await chrome.storage.sync.get('aiAssistantProfiles')).toEqual({})
   })
 
   it('新建方案期间改向量端点、去广告端点、运行模式与服务器，取消后全部恢复且存储不变', async () => {
@@ -1750,6 +1793,11 @@ describe('去广告识别页共用保存条', () => {
     expect(stored.embedKey).toBe('k-emb-new')
     expect(stored.embedModel).toBe('m-emb-new')
     expect(wrapper.find('.actions .field-hint').text()).toBe('已保存')
+
+    // 没有新改动再点保存：共用保存条给出「没有需要保存的修改」。
+    await saveSettingsButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.actions .field-hint').text()).toBe('没有需要保存的修改')
   })
 })
 
