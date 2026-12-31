@@ -24,6 +24,12 @@ const SEGMENTS: SummarySegment[] = [
   { start: 120, end: 300, label: '正片' },
 ]
 
+/** 读侧自愈不能改写 storage（ADR-0032 只读回显）：深拷贝当前缓存 map 供前后对比。 */
+async function summaryCacheSnapshot(): Promise<unknown> {
+  const raw = (await chrome.storage.local.get(SUMMARY_CACHE_STORAGE_KEY)) as Record<string, unknown>
+  return structuredClone(raw[SUMMARY_CACHE_STORAGE_KEY])
+}
+
 describe('summaryCacheKey', () => {
   it('bvid:cid；cid 缺失/非有限数返回 null（不同分 P 不能混用）', () => {
     expect(summaryCacheKey('BV1aa', 11)).toBe('BV1aa:11')
@@ -138,6 +144,61 @@ describe('writeSummaryCache / readSummaryCache', () => {
     expect(entry).not.toBeNull()
     expect(entry?.summary).toBe('# 带前缀的总结\n正文')
     expect(entry?.segments).toEqual(SEGMENTS)
+  })
+
+  it('坏缓存读侧自愈：错位大括号的脏 JSON 原文（含正文里的键名/括号）还原正文与分段', async () => {
+    const summary = '正文提到 "segments" 键、} 与 ] 括号，以及转义引号 \\"。'
+    const dirty =
+      `{"summary": ${JSON.stringify(summary)}}, "segments": ${JSON.stringify([
+        {
+          start: 0,
+          end: 120,
+          label: ' 开场 ',
+          digest: ' 介绍横评背景。 ',
+          points: [{ start: 10, text: ' 封面结论 ' }],
+        },
+        { start: 120, end: 300, label: '正片' },
+      ])}}`
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:11': { bvid: 'BV1ff', cid: 11, summary: dirty, segments: [], savedAt: 11 },
+      },
+    })
+    const beforeRead = await summaryCacheSnapshot()
+    const entry = await readSummaryCache('BV1ff', 11)
+    expect(await summaryCacheSnapshot()).toEqual(beforeRead)
+    expect(entry).not.toBeNull()
+    expect(entry?.bvid).toBe('BV1ff')
+    expect(entry?.cid).toBe(11)
+    expect(entry?.savedAt).toBe(11)
+    expect(entry?.summary).toBe(summary)
+    expect(entry?.segments).toEqual([
+      {
+        start: 0,
+        end: 120,
+        label: '开场',
+        digest: '介绍横评背景。',
+        points: [{ start: 10, text: '封面结论' }],
+      },
+      { start: 120, end: 300, label: '正片' },
+    ])
+  })
+
+  it('坏缓存读侧自愈：合法 JSON 但缺 segments 的旧条目还原正文，segments 为空', async () => {
+    const summary = '# 只有正文的旧总结\n- 没有分段字段'
+    const degraded = JSON.stringify({ summary })
+    await chrome.storage.local.set({
+      [SUMMARY_CACHE_STORAGE_KEY]: {
+        'BV1ff:12': { bvid: 'BV1ff', cid: 12, summary: degraded, segments: [], savedAt: 12 },
+      },
+    })
+    const beforeRead = await summaryCacheSnapshot()
+    const entry = await readSummaryCache('BV1ff', 12)
+    expect(await summaryCacheSnapshot()).toEqual(beforeRead)
+    expect(entry).not.toBeNull()
+    expect(entry?.summary).toBe(summary)
+    expect(entry?.segments).toEqual([])
+    expect(entry?.savedAt).toBe(12)
   })
 
   it('正常 Markdown 条目（含示例 JSON 代码块）原样返回，不误自愈', async () => {

@@ -1,7 +1,8 @@
 // AI 提示词单一维护点：总结与提问的 system 提示词、视频上下文装配、JSON 输出解析全部集中于此。
 // 措辞红线：只依据给定资料、禁止编造；资料不足明说；提问回答必须带溯源标注。
-// 总结输出协议为 JSON 对象；解析遵循「先解析后退化」——JSON 不可用或形状不对时，
-// 原始文本整体作为 summary、segments 为空，保证能力层永不因输出格式问题悬挂。
+// 总结输出协议为 JSON 对象；解析顺序为「先解析 → 字段级恢复 → 退化」：合法/围栏/多对象 JSON
+// 按结构解析；JSON 形态的脏语法或缺字段输出按字段恢复 summary 与可解析的 segments；
+// 普通纯文本或无法恢复时才把原始文本整体作为 summary、segments 为空，保证能力层永不因输出格式问题悬挂。
 
 import type { AiContext } from './port'
 import type { AdSegment, ChatInput, SummarizeInput, SummarizeResult, SummaryPoint, SummarySegment } from './port'
@@ -198,20 +199,29 @@ export function buildChatMessages(input: ChatInput): OpenAiChatMessage[] {
   return messages
 }
 
+/** 从引号下标找配对闭引号（只按反斜杠跳过转义，不校验 JSON 转义）；未闭合返回 null。 */
+function findJsonStringEnd(text: string, quoteIndex: number): number | null {
+  let i = quoteIndex + 1
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2
+      continue
+    }
+    if (text[i] === '"') return i
+    i += 1
+  }
+  return null
+}
+
 function matchJsonContainerEnd(text: string, start: number): number | null {
   const stack: string[] = []
   let i = start
   while (i < text.length) {
     const char = text[i]
     if (char === '"') {
-      i += 1
-      while (i < text.length) {
-        if (text[i] === '\\') i += 2
-        else if (text[i] === '"') {
-          i += 1
-          break
-        } else i += 1
-      }
+      const end = findJsonStringEnd(text, i)
+      if (end === null) return null
+      i = end + 1
       continue
     }
     if (char === '{' || char === '[') stack.push(char === '{' ? '}' : ']')
@@ -226,6 +236,95 @@ function matchJsonContainerEnd(text: string, start: number): number | null {
 
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface JsonStringToken {
+  /** 闭引号下标。 */
+  end: number
+  value: string
+}
+
+/** 从引号下标读一个完整 JSON 字符串（转义感知）；未闭合/解码失败返回 null。 */
+function readJsonStringToken(text: string, quoteIndex: number): JsonStringToken | null {
+  const end = findJsonStringEnd(text, quoteIndex)
+  if (end === null) return null
+  try {
+    const value: unknown = JSON.parse(text.slice(quoteIndex, end + 1))
+    return typeof value === 'string' ? { end, value } : null
+  } catch {
+    return null
+  }
+}
+
+/** 跳过空白，返回下一个非空白字符下标。 */
+function skipWhitespace(text: string, start: number): number {
+  let i = start
+  while (i < text.length && /\s/.test(text[i] ?? '')) i += 1
+  return i
+}
+
+/** 总结输出是否呈 JSON 形态：trim 后以 '{' 开始，或任意围栏块正文 trim 后以 '{' 开始。 */
+function isJsonLikeSummaryOutput(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{')) return true
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)
+  return fenced?.[1]?.trim().startsWith('{') ?? false
+}
+
+interface RecoveredSummaryFields {
+  summary: string | null
+  segments: unknown[] | null
+}
+
+/**
+ * 脏 JSON 字段级恢复：模型偶尔把 summary 后的 '}' 写早（`{"summary": "..."}, "segments": [...]}`），
+ * extractJson 只拿得到 summary 对象。这里字符串感知地扫顶层键，单独解出 summary 字面量与
+ * 配对完整的 segments 数组；正文里的键名/括号/转义引号不会误判，截断的数组只放弃分段。
+ */
+function recoverSummaryFields(text: string): RecoveredSummaryFields {
+  let summary: string | null = null
+  let segments: unknown[] | null = null
+  let depth = 0
+  let i = 0
+  while (i < text.length) {
+    const char = text[i]
+    if (char === '"') {
+      const key = readJsonStringToken(text, i)
+      if (key === null) break
+      const cursor = skipWhitespace(text, key.end + 1)
+      // 错位 '}' 会把后续 segments 键降到 depth 0，故接受 depth <= 1；嵌套对象里的同名键被 depth 挡住。
+      const isTargetKey =
+        text[cursor] === ':' && depth <= 1 && (key.value === 'summary' || key.value === 'segments')
+      if (isTargetKey) {
+        const valueStart = skipWhitespace(text, cursor + 1)
+        if (key.value === 'summary' && summary === null && text[valueStart] === '"') {
+          const value = readJsonStringToken(text, valueStart)
+          if (value !== null) {
+            if (value.value.trim() !== '') summary = value.value
+            i = value.end + 1
+            continue
+          }
+        } else if (key.value === 'segments' && segments === null && text[valueStart] === '[') {
+          const end = matchJsonContainerEnd(text, valueStart)
+          if (end === null) break
+          try {
+            const parsed: unknown = JSON.parse(text.slice(valueStart, end + 1))
+            if (Array.isArray(parsed)) segments = parsed
+          } catch {
+            // 数组本身非法：保留已拿到的 summary，不因分段损坏整段退化。
+          }
+          i = end + 1
+          continue
+        }
+      }
+      i = key.end + 1
+      continue
+    }
+    if (char === '{' || char === '[') depth += 1
+    else if (char === '}' || char === ']') depth = Math.max(0, depth - 1)
+    i += 1
+  }
+  return { summary, segments }
 }
 
 /**
@@ -342,23 +441,36 @@ export function parsePoints(value: unknown, segmentStart: number, segmentEnd: nu
   return { points: unique.slice(0, POINTS_PER_SEGMENT_MAX) }
 }
 
-/** 总结输出「先解析后退化」：JSON 形状完整取其结构，否则原文整体作为 summary。 */
+/**
+ * 总结输出「先解析 → 字段级恢复 → 退化」：完整 JSON 形状取其结构；JSON 形态输出缺字段或脏语法时
+ * 按字段恢复 summary 与可解析的 segments；纯文本或无法恢复时原文整体作为 summary、segments 为空。
+ */
 export function parseSummarizeResponse(raw: string): SummarizeResult {
   const parsed = extractJson(raw)
   const candidate =
     typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : null
-  const summary =
+  const candidateSummary =
     candidate && typeof candidate.summary === 'string' && candidate.summary.trim() !== ''
       ? candidate.summary
       : null
-  const rawSegments = candidate && Array.isArray(candidate.segments) ? candidate.segments : null
-  if (summary === null || rawSegments === null) {
+  const candidateSegments = candidate && Array.isArray(candidate.segments) ? candidate.segments : null
+  // 结构化 candidate 缺 summary 或缺 segments 数组时，仅对 JSON 形态文本做字段级恢复；
+  // 普通纯文本即使提到 "summary" 字样也不会被当 JSON 字段截走。
+  const recovered =
+    isJsonLikeSummaryOutput(raw) && (candidateSummary === null || candidateSegments === null)
+      ? recoverSummaryFields(raw)
+      : null
+  const summary = candidateSummary ?? recovered?.summary ?? null
+  if (summary === null) {
     return { summary: raw.trim(), segments: [] }
   }
+  const rawSegments = candidateSegments ?? recovered?.segments ?? null
   const segments: SummarySegment[] = []
-  for (const item of rawSegments) {
-    const segment = parseSummarySegment(item)
-    if (segment !== null) segments.push(segment)
+  if (rawSegments !== null) {
+    for (const item of rawSegments) {
+      const segment = parseSummarySegment(item)
+      if (segment !== null) segments.push(segment)
+    }
   }
   return { summary, segments }
 }

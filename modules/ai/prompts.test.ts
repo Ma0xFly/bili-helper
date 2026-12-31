@@ -227,6 +227,70 @@ describe('parseSummarizeResponse（先解析后退化）', () => {
     expect(result.segments).toEqual([{ start: 4, end: 9, label: '好' }])
   })
 
+  it('合法 JSON 缺 segments 或 segments 非数组时保留正文，不把 raw JSON 当 summary', () => {
+    const missing = parseSummarizeResponse(JSON.stringify({ summary: '只有正文，没有分段' }))
+    expect(missing).toEqual({ summary: '只有正文，没有分段', segments: [] })
+
+    const wrongType = parseSummarizeResponse(
+      JSON.stringify({ summary: '正文还在', segments: 'oops' }),
+    )
+    expect(wrongType).toEqual({ summary: '正文还在', segments: [] })
+  })
+
+  it('脏 JSON 错位大括号：字段级恢复 summary 与 segments，正文中的键名/括号/转义引号不误判', () => {
+    const summary = '正文提到 "segments" 键、转义引号 \\" 以及 } ] 花括号。'
+    const segmentsRaw = JSON.stringify([
+      {
+        start: 0,
+        end: 10,
+        label: ' 开场 ',
+        digest: ' 摘要 ',
+        points: [{ start: 5, text: ' 要点 ' }],
+      },
+      { start: 10, end: 20, label: '正片' },
+      { start: 'x', end: 20, label: '坏段' },
+    ])
+    // 模型真实脏输出：summary 后多一个 '}'，再接 ', "segments": [...]}'。
+    const raw = `{"summary": ${JSON.stringify(summary)}}, "segments": ${segmentsRaw}}`
+    const expected = {
+      summary,
+      segments: [
+        { start: 0, end: 10, label: '开场', digest: '摘要', points: [{ start: 5, text: '要点' }] },
+        { start: 10, end: 20, label: '正片' },
+      ],
+    }
+    expect(parseSummarizeResponse(raw)).toEqual(expected)
+    expect(parseSummarizeResponse(`\`\`\`json\n${raw}\n\`\`\``)).toEqual(expected)
+  })
+
+  it('前导说明 + 围栏脏 JSON 也能字段级恢复 summary 与 segments', () => {
+    const summary = '带前导说明的围栏脏正文，提到 "segments" 与 } 括号。'
+    const segmentsRaw = JSON.stringify([
+      { start: 0, end: 30, label: ' 开场 ' },
+      { start: 30, end: 60, label: '正文' },
+    ])
+    const dirty = `{"summary": ${JSON.stringify(summary)}}, "segments": ${segmentsRaw}}`
+    const raw = `以下是总结：\n\`\`\`json\n${dirty}\n\`\`\``
+    expect(parseSummarizeResponse(raw)).toEqual({
+      summary,
+      segments: [
+        { start: 0, end: 30, label: '开场' },
+        { start: 30, end: 60, label: '正文' },
+      ],
+    })
+  })
+
+  it('脏 JSON 的 segments 截断/损坏时仍恢复 summary，不退化原始 JSON', () => {
+    const summary = '正文提到 "segments" 与 } ] 但分段被截断。'
+    const raw = `{"summary": ${JSON.stringify(summary)}}, "segments": [{"start": 0, "end": 10, "label": "开场"}`
+    expect(parseSummarizeResponse(raw)).toEqual({ summary, segments: [] })
+  })
+
+  it('纯文本里出现 "summary" 字样不被误当 JSON 字段截走', () => {
+    const plain = '模型直接输出的纯文本总结，里面提到 "summary" 和 "segments" 字段名。'
+    expect(parseSummarizeResponse(plain)).toEqual({ summary: plain, segments: [] })
+  })
+
   it('JSON 不可解析/形状不对时退化为原文 summary、segments 空', () => {
     const degraded = parseSummarizeResponse('模型直接输出的一段文字总结。')
     expect(degraded).toEqual({ summary: '模型直接输出的一段文字总结。', segments: [] })
