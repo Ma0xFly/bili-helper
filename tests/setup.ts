@@ -73,6 +73,11 @@ const sync = createStorageArea('sync')
 const local = createStorageArea('local')
 const session = createStorageArea('session')
 
+// host 权限 mock：默认「都已授予/请求即同意」，单测按需覆写 contains / request。
+// 覆写只影响当前用例，beforeEach 重置回默认值防止串扰。
+const permissionsContains = vi.fn(async () => true)
+const permissionsRequest = vi.fn(async () => true)
+
 ;(globalThis as unknown as { chrome: unknown }).chrome = {
   storage: {
     sync,
@@ -87,12 +92,20 @@ const session = createStorageArea('session')
       }),
     },
   },
+  permissions: {
+    contains: permissionsContains,
+    request: permissionsRequest,
+  },
 }
 
 // 每个用例前清空存储与 mock 调用历史，避免用例间状态与调用次数串扰；
 // 已安装的 storage 对象引用保持不变。
 beforeEach(() => {
   vi.clearAllMocks()
+  permissionsContains.mockReset()
+  permissionsContains.mockResolvedValue(true)
+  permissionsRequest.mockReset()
+  permissionsRequest.mockResolvedValue(true)
   sync._store.clear()
   local._store.clear()
   session._store.clear()

@@ -10,7 +10,14 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { testChatEndpoint, testEmbeddingEndpoint } from '../../modules/ai/endpoint-test'
 import type { EndpointTestResult } from '../../modules/ai/endpoint-test'
+import {
+  endpointOriginPatterns,
+  missingEndpointOrigins,
+  requestEndpointOrigins,
+} from '../../modules/ai/host-permissions'
+import type { EndpointPermissionResult } from '../../modules/ai/host-permissions'
 import { listModels } from '../../modules/ai/llm/client'
+import type { ListModelsParams } from '../../modules/ai/llm/client'
 import { probeServerEndpoint } from '../../modules/ai/server-probe'
 import { AD_SIGNAL_CORPUS } from '../../modules/ai/rag/corpus'
 import {
@@ -220,6 +227,7 @@ onMounted(async () => {
     // 读取失败要给可见提示，而不是静默留下空表单。
     loadError.value = '设置加载失败，请刷新重试'
   }
+  await refreshMissingOrigins()
   // 另一个标签页/方案/备份导入改了设置：把远端字段合并进草稿，不静默丢、也不覆盖正在编辑的字段。
   startStorageWatch()
   void loadProfiles()
@@ -229,8 +237,10 @@ onMounted(async () => {
 watch(active, (page) => {
   // 切页时清掉上一页的即时开关回执，避免在另一页复现旧反馈。
   settingHint.value = null
+  permissionHint.value = null
   if (page === 'overview') void loadOverview()
   if (page === 'maintain') void loadFailures()
+  if (page === 'overview' || page === 'service') void refreshMissingOrigins()
 })
 
 /** 页签键盘切换：←/→ 环绕、Home/End 到首尾；选中后焦点跟随（ARIA tabs 模式）。 */
@@ -447,19 +457,49 @@ const embedModelsLoading = ref(false)
 const chatModelsHint = ref('')
 const embedModelsHint = ref('')
 
+type ModelListFetchResult =
+  | { ok: true; models: string[] }
+  | { ok: false; hint: string; error?: unknown }
+
+/**
+ * 拉取模型列表的共同流程：权限门禁 → 请求 → 失败后复查权限。
+ * 权限被拒时不发请求；返回结果供调用方更新选项/提示并按需记诊断日志。
+ */
+async function fetchModelListWithPermissions(
+  params: ListModelsParams,
+): Promise<ModelListFetchResult> {
+  const permissionError = permissionErrorText(await ensureEndpointPermissions([params.baseUrl]))
+  if (permissionError !== null) {
+    return { ok: false, hint: `拉取失败 · ${permissionError}` }
+  }
+  try {
+    return { ok: true, models: await listModels(params) }
+  } catch (error) {
+    // 拉取失败不阻塞：退回手动输入（组合框保持可输入）。
+    const missingText = await permissionFailureFor([params.baseUrl])
+    return {
+      ok: false,
+      hint: missingText === null ? FETCH_MODELS_HINT : `拉取失败 · ${missingText}`,
+      error,
+    }
+  }
+}
+
 async function fetchChatModels(): Promise<void> {
   chatModelsLoading.value = true
   chatModelsHint.value = ''
   try {
-    // 拉取失败不阻塞：退回手动输入（组合框保持可输入）。
-    chatModelOptions.value = await listModels({
+    const result = await fetchModelListWithPermissions({
       baseUrl: form.apiUrl,
       apiKey: form.apiKey,
       format: form.apiFormat,
     })
-  } catch (error) {
-    chatModelsHint.value = FETCH_MODELS_HINT
-    recordFetchFailure('模型列表', error)
+    if (result.ok) {
+      chatModelOptions.value = result.models
+    } else {
+      chatModelsHint.value = result.hint
+      recordFetchFailure('模型列表', result.error)
+    }
   } finally {
     chatModelsLoading.value = false
   }
@@ -468,12 +508,18 @@ async function fetchChatModels(): Promise<void> {
 async function fetchEmbedModels(): Promise<void> {
   embedModelsLoading.value = true
   embedModelsHint.value = ''
+  const endpoint = resolveEmbeddingEndpoint(form)
   try {
-    const endpoint = resolveEmbeddingEndpoint(form)
-    embedModelOptions.value = await listModels({ baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey })
-  } catch (error) {
-    embedModelsHint.value = FETCH_MODELS_HINT
-    recordFetchFailure('模型列表', error)
+    const result = await fetchModelListWithPermissions({
+      baseUrl: endpoint.baseUrl,
+      apiKey: endpoint.apiKey,
+    })
+    if (result.ok) {
+      embedModelOptions.value = result.models
+    } else {
+      embedModelsHint.value = result.hint
+      recordFetchFailure('模型列表', result.error)
+    }
   } finally {
     embedModelsLoading.value = false
   }
@@ -569,6 +615,103 @@ const costSummary = computed(() => {
 
 type Feedback = { kind: 'ok' | 'warn' | 'fail'; text: string }
 
+// ---------- 站点访问权限检测与恢复 ----------
+// Chrome 会收回扩展的 host permissions，此后所有 AI fetch 被浏览器拦截；
+// 在内容区顶部提示并提供一键恢复（request 必须在点击手势里同步发起）。
+const missingOrigins = ref<string[]>([])
+const restoringPermissions = ref(false)
+// 只取 ok/fail 两态：权限提示没有「黄灯」语义，别为不存在的状态留分支。
+type PermissionHint = { kind: 'ok' | 'fail'; text: string }
+const permissionHint = ref<PermissionHint | null>(null)
+
+const HOST_PERMISSION_GUIDE =
+  'chrome://extensions → 本扩展 → 详情 → 站点访问权限选「在所有网站上」'
+
+/**
+ * 缺站点访问权限的唯一文案入口：点击时被拒与网络失败后复查都走这里，
+ * 保证两处都给出同一个恢复入口（顶部 banner 按钮 + chrome://extensions 手动兜底）。
+ */
+function sitePermissionRequiredText(error?: string): string {
+  const detail = error === undefined || error === '' ? '' : `（${error}）`
+  return `站点访问权限未授予${detail}：请点页面顶部「恢复访问权限」重试，或在 ${HOST_PERMISSION_GUIDE} 手动开启`
+}
+
+async function refreshMissingOrigins(): Promise<void> {
+  missingOrigins.value = await missingEndpointOrigins([
+    form.apiUrl,
+    form.embedBaseUrl,
+    form.detectApiUrl,
+    form.serverBaseUrl,
+  ])
+}
+
+function restorePermissions(): void {
+  if (missingOrigins.value.length === 0 || restoringPermissions.value) return
+  const origins = [...missingOrigins.value]
+  permissionHint.value = null
+  restoringPermissions.value = true
+  // 必须在点击手势内同步发起 permissions.request：先拿到 Promise，再做任何 await。
+  const pending = requestEndpointOrigins(origins)
+  void (async () => {
+    try {
+      const result = await pending
+      permissionHint.value = result.granted
+        ? { kind: 'ok', text: '已恢复访问权限' }
+        : { kind: 'fail', text: sitePermissionRequiredText(result.error) }
+      await refreshMissingOrigins()
+    } catch {
+      permissionHint.value = { kind: 'fail', text: sitePermissionRequiredText() }
+    } finally {
+      restoringPermissions.value = false
+    }
+  })()
+}
+
+/**
+ * 端点操作前的权限门禁（点击测试连接/拉取模型前调用）。
+ * 已刷新的 missingOrigins 命中时同步进入 requestEndpointOrigins，保住用户点击手势；
+ * 其余情况（包括挂载后才被收回、或刚改过的端点）实时查 contains 兜底。
+ */
+async function ensureEndpointPermissions(
+  urls: string[],
+): Promise<EndpointPermissionResult> {
+  const patterns = endpointOriginPatterns(urls)
+  const knownMissing = patterns.filter((pattern) => missingOrigins.value.includes(pattern))
+  if (knownMissing.length > 0) {
+    // 必须先同步调用 requestEndpointOrigins（内部同步调 permissions.request），再做任何 await。
+    const pending = requestEndpointOrigins(knownMissing)
+    const result = await pending
+    await refreshMissingOrigins()
+    return result
+  }
+  // 权限可能在挂载检查之后才被收回（或端点是刚改的）：实时查一次 contains 兜底，
+  // 缺权限时仍会请求（此时可能已离开点击手势，被拒绝时由 result.error 给出恢复指引）。
+  const missing = await missingEndpointOrigins(urls)
+  if (missing.length === 0) return { granted: true }
+  const result = await requestEndpointOrigins(missing)
+  await refreshMissingOrigins()
+  return result
+}
+
+/** 门禁结果的文案形态：未授予时返回权限修复文案，已授予返回 null。 */
+function permissionErrorText(permission: EndpointPermissionResult): string | null {
+  return permission.granted ? null : sitePermissionRequiredText(permission.error)
+}
+
+/** 网络类失败后复查：权限缺失时返回修复文案，并把缺失项补进顶部 banner。 */
+async function permissionFailureFor(urls: string[]): Promise<string | null> {
+  const missing = await missingEndpointOrigins(urls)
+  if (missing.length === 0) return null
+  // 权限可能在挂载检查之后才被收回：不更新 missingOrigins 的话，文案指向的 banner 不会出现。
+  missingOrigins.value = [...new Set([...missingOrigins.value, ...missing])]
+  return sitePermissionRequiredText()
+}
+
+/** 探测失败后复查权限：缺权限时返回权限修复文案，否则沿用原失败原因。 */
+async function permissionRecheckedReason(urls: string[], reason: string): Promise<string> {
+  return (await permissionFailureFor(urls)) ?? reason
+}
+
 // ---------- 服务商预设（开源客户端惯例）：一键填地址，模型输入给推荐占位 ----------
 // 模型名只作 placeholder 提示（迭代快，不自动写入表单）；拉取模型按钮随时拿真实列表。
 const CHAT_PRESETS: { name: string; url: string; model?: string }[] = [
@@ -618,6 +761,21 @@ function asFeedback(result: EndpointTestResult): Feedback {
   return { kind: 'fail', text: `连接失败 · ${result.reason}` }
 }
 
+/**
+ * 端点连通测试共同流程：权限门禁 → 探测 → 网络类失败后复查权限（可能挂载后才被收回）。
+ * 权限被拒时返回不带 failure 的失败结果，调用方不会把它记入诊断日志。
+ */
+async function runEndpointProbe(
+  urls: string[],
+  probe: () => Promise<EndpointTestResult>,
+): Promise<EndpointTestResult> {
+  const permissionError = permissionErrorText(await ensureEndpointPermissions(urls))
+  if (permissionError !== null) return { ok: false, reason: permissionError }
+  const result = await probe()
+  if (result.ok || result.failure?.kind !== 'network') return result
+  return { ...result, reason: await permissionRecheckedReason(urls, result.reason) }
+}
+
 async function runInlineTest(
   state: InlineTestState,
   probe: () => Promise<Feedback>,
@@ -639,12 +797,14 @@ async function testChatInline(): Promise<void> {
     return
   }
   await runInlineTest(chatTest, async () => {
-    const result = await testChatEndpoint({
-      baseUrl: form.apiUrl,
-      model: form.model,
-      apiKey: form.apiKey,
-      format: form.apiFormat,
-    })
+    const result = await runEndpointProbe([form.apiUrl], () =>
+      testChatEndpoint({
+        baseUrl: form.apiUrl,
+        model: form.model,
+        apiKey: form.apiKey,
+        format: form.apiFormat,
+      }),
+    )
     recordTestFailure(result, form.apiUrl, form.model)
     return asFeedback(result)
   })
@@ -675,11 +835,13 @@ async function testEmbedInline(): Promise<void> {
     return
   }
   await runInlineTest(embedTest, async () => {
-    const result = await testEmbeddingEndpoint({
-      baseUrl: endpoint.baseUrl,
-      model: endpoint.model,
-      apiKey: endpoint.apiKey,
-    })
+    const result = await runEndpointProbe([endpoint.baseUrl], () =>
+      testEmbeddingEndpoint({
+        baseUrl: endpoint.baseUrl,
+        model: endpoint.model,
+        apiKey: endpoint.apiKey,
+      }),
+    )
     recordTestFailure(result, endpoint.baseUrl, endpoint.model)
     return asFeedback(result)
   })
@@ -692,7 +854,7 @@ async function testDetectInline(): Promise<void> {
     return
   }
   await runInlineTest(detectTest, async () => {
-    const result = await testChatEndpoint(endpoint)
+    const result = await runEndpointProbe([endpoint.baseUrl], () => testChatEndpoint(endpoint))
     recordTestFailure(result, endpoint.baseUrl, endpoint.model)
     return asFeedback(result)
   })
@@ -704,12 +866,19 @@ async function testServerInline(): Promise<void> {
     return
   }
   await runInlineTest(serverTest, async () => {
+    const permissionError = permissionErrorText(await ensureEndpointPermissions([form.serverBaseUrl]))
+    if (permissionError !== null) {
+      return { kind: 'fail', text: `连接失败 · ${permissionError}` }
+    }
     const probe = await probeServerEndpoint({ baseUrl: form.serverBaseUrl, token: form.serverToken })
     if (probe.ok && probe.healthSupported) {
       return { kind: 'ok', text: `连接成功 · 响应 ${probe.ms}ms` }
     }
     if (probe.ok) return { kind: 'warn', text: '服务器可达，但未提供体检接口（不影响转发）' }
-    return { kind: 'fail', text: `连接失败 · ${probe.reason}` }
+    return {
+      kind: 'fail',
+      text: `连接失败 · ${await permissionRecheckedReason([form.serverBaseUrl], probe.reason)}`,
+    }
   })
 }
 
@@ -718,6 +887,7 @@ const saveHint = ref('')
 
 async function save(): Promise<void> {
   const patch = formPatch()
+  let savedOk = false
   try {
     if (Object.keys(patch).length === 0) {
       saveHint.value = '没有需要保存的修改'
@@ -726,10 +896,12 @@ async function save(): Promise<void> {
       savedSettings.value = await writeAiSettings(patch)
       saveHint.value = '已保存'
     }
+    savedOk = true
   } catch {
     // 写入失败要有明确提示而不是静默吞掉。
     saveHint.value = '保存失败，请重试'
   }
+  if (savedOk) await refreshMissingOrigins()
   if (saveTimer !== undefined) window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => {
     saveHint.value = ''
@@ -1026,6 +1198,7 @@ async function onApplyProfile(): Promise<void> {
     if (creatingProfile.value) restoreProfileDraft()
     // 应用即写入存储（主设置已更新），表单同步搬运，无需再点保存。
     applyStoredToForm(await applyProfile(selectedProfileId.value))
+    await refreshMissingOrigins()
     profileHint.value = { kind: 'ok', text: '方案已应用并保存' }
   } catch (error) {
     profileHint.value = {
@@ -1385,7 +1558,7 @@ async function onImportBackup(): Promise<void> {
   try {
     const summary = await applyBackup(parseBackup(text))
     applyStoredToForm(await readAiSettings())
-    await Promise.all([loadUserCorpus(), loadProfiles()])
+    await Promise.all([loadUserCorpus(), loadProfiles(), refreshMissingOrigins()])
     const skippedNote =
       summary.skipped.length > 0 ? `；跳过 ${summary.skipped.length} 项（${summary.skipped.join('；')}）` : ''
     backupHint.value =
@@ -1550,6 +1723,43 @@ onMounted(loadFeedbackStats)
     </aside>
 
     <main class="content">
+      <section
+        v-if="missingOrigins.length > 0"
+        class="permission-banner"
+        role="alert"
+        aria-labelledby="permission-banner-title"
+      >
+        <div class="permission-banner-main">
+          <h2 id="permission-banner-title" class="permission-banner-title">
+            浏览器收回了本扩展的站点访问权限，AI 请求会被拦截
+          </h2>
+          <p class="permission-banner-desc">
+            当前端点的站点访问权限未授予。点「恢复访问权限」一键恢复；也可在 chrome://extensions → 本扩展 → 详情 → 站点访问权限选「在所有网站上」手动恢复。
+          </p>
+          <div class="permission-patterns" aria-label="缺失的站点访问权限">
+            <code v-for="pattern in missingOrigins" :key="pattern" class="permission-pattern">{{ pattern }}</code>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="primary permission-restore"
+          :disabled="restoringPermissions"
+          @click="restorePermissions"
+        >
+          {{ restoringPermissions ? '恢复中…' : '恢复访问权限' }}
+        </button>
+      </section>
+      <div
+        v-if="permissionHint"
+        class="feedback permission-feedback"
+        :class="permissionHint.kind"
+        aria-live="polite"
+      >
+        <span class="badge" aria-hidden="true">
+          {{ permissionHint.kind === 'ok' ? '✓' : '✕' }}
+        </span>
+        <span>{{ permissionHint.text }}</span>
+      </div>
       <!-- ================= 概览 ================= -->
       <section v-show="active === 'overview'" class="page" aria-label="概览">
         <header class="page-head">
@@ -2991,6 +3201,74 @@ onMounted(loadFeedbackStats)
   margin: 0 0 16px;
 }
 
+/* ---------- 站点访问权限恢复 banner（所有页面共用内容区顶部） ---------- */
+.permission-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-bottom: 16px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: var(--bh-warn-soft);
+  border: 1px solid var(--bh-border-warn);
+  box-shadow: 0 10px 28px var(--bh-shadow-card);
+}
+
+.permission-banner-main {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.permission-banner-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--bh-warn-deep);
+}
+
+.permission-banner-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--bh-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.permission-patterns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 9px;
+}
+
+.permission-pattern {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bh-surface-input);
+  border: 1px solid var(--bh-border-warn);
+  color: var(--bh-warn-deep);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.permission-restore {
+  flex: 0 0 auto;
+}
+
+.permission-feedback {
+  margin-top: 0;
+  margin-bottom: 16px;
+}
+
 /* ---------- 分组标题 + 单面板行列表 ---------- */
 .section-label {
   display: flex;
@@ -4285,6 +4563,14 @@ button {
 
   .panel.pad {
     padding: 16px;
+  }
+
+  .permission-banner {
+    padding: 14px;
+  }
+
+  .permission-restore {
+    width: 100%;
   }
 
   .acc-head {

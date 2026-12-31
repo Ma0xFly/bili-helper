@@ -2537,3 +2537,480 @@ describe('设置页信息架构（#29）', () => {
     expect(wrapper.find('.actions .feedback.warn').text()).toContain('已取消新建')
   })
 })
+
+describe('站点访问权限检测与恢复（#30）', () => {
+  type PermissionFn = (permissions: chrome.permissions.Permissions) => Promise<boolean>
+
+  function permissionsMocks() {
+    return {
+      contains: vi.mocked(chrome.permissions.contains as PermissionFn),
+      request: vi.mocked(chrome.permissions.request as PermissionFn),
+    }
+  }
+
+  function stubFlowFetch(events: string[] = []): string[] {
+    const calls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: RequestInfo | URL) => {
+        const target = String(url)
+        calls.push(target)
+        events.push(`fetch:${target}`)
+        if (target.includes('/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'm-1' }] }), { status: 200 })
+        }
+        if (target.includes('/embeddings')) {
+          return new Response(JSON.stringify({ data: [{ index: 0, embedding: [0.1] }] }), {
+            status: 200,
+          })
+        }
+        if (target.includes('/ai/health')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'pong' } }] }), {
+          status: 200,
+        })
+      }),
+    )
+    return calls
+  }
+
+  function inlineFailureText(wrapper: ReturnType<typeof mount>): string {
+    const feedback = wrapper.find('.inline-feedback.fail')
+    return feedback.exists() ? feedback.text() : ''
+  }
+
+  function modelsFailureHint(container: string) {
+    return (wrapper: ReturnType<typeof mount>): string =>
+      wrapper
+        .findAll(`${container} .field-hint`)
+        .map((node) => node.text())
+        .find((text) => text.includes('拉取失败')) ?? ''
+  }
+
+  function chatFetchModelsButton(wrapper: ReturnType<typeof mount>) {
+    const button = wrapper
+      .find('.chat-endpoint-card')
+      .findAll('button')
+      .find((item) => item.text().includes('拉取模型'))
+    if (!button) throw new Error('找不到对话端点「拉取模型」按钮')
+    return button
+  }
+
+  function embedFetchModelsButton(wrapper: ReturnType<typeof mount>) {
+    const button = wrapper
+      .find('#advanced-embed')
+      .findAll('button')
+      .find((item) => item.text().includes('拉取模型'))
+    if (!button) throw new Error('找不到向量端点「拉取模型」按钮')
+    return button
+  }
+
+  interface PermissionFlow {
+    name: string
+    settings: Record<string, unknown>
+    missingPattern: string
+    expectedFetch: string
+    run: (wrapper: ReturnType<typeof mount>) => Promise<void>
+    feedbackText: (wrapper: ReturnType<typeof mount>) => string
+  }
+
+  const permissionFlows: PermissionFlow[] = [
+    {
+      name: '测试对话端点',
+      settings: {
+        mode: 'local',
+        apiUrl: 'http://chat.local:3425/v1',
+        model: 'm-1',
+        apiKey: 'k',
+      },
+      missingPattern: 'http://chat.local/*',
+      expectedFetch: 'http://chat.local:3425/v1/chat/completions',
+      run: async (wrapper) => {
+        await wrapper.find('button[aria-label="测试对话端点"]').trigger('click')
+      },
+      feedbackText: inlineFailureText,
+    },
+    {
+      name: '测试向量端点（继承对话端点）',
+      settings: {
+        mode: 'local',
+        apiUrl: 'http://chat.local:3425/v1',
+        model: 'm-1',
+        apiKey: 'k',
+      },
+      missingPattern: 'http://chat.local/*',
+      expectedFetch: 'http://chat.local:3425/v1/embeddings',
+      run: async (wrapper) => {
+        await wrapper.find('button[aria-label="测试向量端点"]').trigger('click')
+      },
+      feedbackText: inlineFailureText,
+    },
+    {
+      name: '测试去广告端点',
+      settings: {
+        mode: 'local',
+        apiUrl: 'https://chat.example/v1',
+        model: 'm-1',
+        apiKey: 'k',
+        detectApiUrl: 'http://detect.local:3425/v1',
+        detectModel: 'd-1',
+      },
+      missingPattern: 'http://detect.local/*',
+      expectedFetch: 'http://detect.local:3425/v1/chat/completions',
+      run: async (wrapper) => {
+        await wrapper.find('button[aria-label="测试去广告端点"]').trigger('click')
+      },
+      feedbackText: inlineFailureText,
+    },
+    {
+      name: '测试服务器连接',
+      settings: {
+        mode: 'server',
+        serverBaseUrl: 'http://srv.local:8080',
+        serverToken: 'tok',
+      },
+      missingPattern: 'http://srv.local/*',
+      expectedFetch: 'http://srv.local:8080/ai/health',
+      run: async (wrapper) => {
+        await wrapper.find('button[aria-label="测试服务器连接"]').trigger('click')
+      },
+      feedbackText: inlineFailureText,
+    },
+    {
+      name: '拉取对话模型',
+      settings: { apiUrl: 'http://chat.local:3425/v1' },
+      missingPattern: 'http://chat.local/*',
+      expectedFetch: 'http://chat.local:3425/v1/models',
+      run: async (wrapper) => {
+        await chatFetchModelsButton(wrapper).trigger('click')
+      },
+      feedbackText: modelsFailureHint('.chat-endpoint-card'),
+    },
+    {
+      name: '拉取嵌入模型',
+      settings: {
+        apiUrl: 'https://chat.example/v1',
+        embedBaseUrl: 'http://embed.local:3425/v1',
+      },
+      missingPattern: 'http://embed.local/*',
+      expectedFetch: 'http://embed.local:3425/v1/models',
+      run: async (wrapper) => {
+        await embedFetchModelsButton(wrapper).trigger('click')
+      },
+      feedbackText: modelsFailureHint('#advanced-embed'),
+    },
+  ]
+
+  it('默认权限齐全：不显示恢复 banner，也不主动请求权限', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+    const { request } = permissionsMocks()
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('恢复访问权限')
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('缺失端点 host 权限：内容区顶部显示 banner、列出 pattern 并给出手动兜底', async () => {
+    const { contains } = permissionsMocks()
+    contains.mockResolvedValue(false)
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    const content = wrapper.find('.content')
+    expect(content.element.firstElementChild?.getAttribute('role')).toBe('alert')
+    const banner = wrapper.find('[role="alert"]')
+    expect(banner.text()).toContain('浏览器收回了本扩展的站点访问权限')
+    expect(banner.text()).toContain('http://127.0.0.1/*')
+    expect(banner.text()).toContain('chrome://extensions')
+    expect(banner.text()).toContain('在所有网站上')
+    expect(banner.text()).toContain('恢复访问权限')
+  })
+
+  it('点「恢复访问权限」：同步请求缺失 origins，授予后 banner 消失并保留成功提示', async () => {
+    const { contains, request } = permissionsMocks()
+    const missingPattern = 'http://127.0.0.1/*'
+    let granted = false
+    contains.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      return origins.every((origin) => origin !== missingPattern) || granted
+    })
+    request.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      if (origins.includes(missingPattern)) granted = true
+      return true
+    })
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+
+    const restore = wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('恢复访问权限'))
+    if (!restore) throw new Error('找不到「恢复访问权限」按钮')
+    await restore.trigger('click')
+    expect(request).toHaveBeenCalledWith({ origins: [missingPattern] })
+
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已恢复访问权限')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已恢复访问权限')
+  })
+
+  it('恢复权限被拒绝：banner 保留并显示失败说明与手动恢复去向', async () => {
+    const { contains, request } = permissionsMocks()
+    contains.mockResolvedValue(false)
+    request.mockResolvedValue(false)
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+    const restore = wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('恢复访问权限'))
+    if (!restore) throw new Error('找不到「恢复访问权限」按钮')
+    await restore.trigger('click')
+    await flushPromises()
+
+    const banner = wrapper.find('[role="alert"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('http://127.0.0.1/*')
+    const fail = wrapper.findAll('.feedback.fail').map((node) => node.text()).join('\n')
+    expect(fail).toContain('站点访问权限')
+    expect(fail).toContain('chrome://extensions')
+    expect(fail).toContain('在所有网站上')
+    expect(wrapper.text()).not.toContain('已恢复访问权限')
+  })
+
+  it('恢复权限请求异常：banner 保留并显示失败说明', async () => {
+    const { contains, request } = permissionsMocks()
+    contains.mockResolvedValue(false)
+    request.mockImplementation(async () => {
+      throw new Error('permission prompt failed')
+    })
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+    const restore = wrapper
+      .findAll('button')
+      .find((item) => item.text().includes('恢复访问权限'))
+    if (!restore) throw new Error('找不到「恢复访问权限」按钮')
+    await restore.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+    const fail = wrapper.findAll('.feedback.fail').map((node) => node.text()).join('\n')
+    expect(fail).toContain('站点访问权限')
+    expect(fail).toContain('chrome://extensions')
+  })
+
+  for (const flow of permissionFlows) {
+    it(`缺权限时${flow.name}：先请求权限，授予后继续原流程`, async () => {
+      await chrome.storage.sync.set({ aiAssistantSettings: flow.settings })
+      const { contains, request } = permissionsMocks()
+      const events: string[] = []
+      let granted = false
+      contains.mockImplementation(async (details: { origins?: string[] }) => {
+        const origins = details.origins ?? []
+        return origins.every((origin) => origin !== flow.missingPattern) || granted
+      })
+      request.mockImplementation(async (details: { origins?: string[] }) => {
+        const origins = details.origins ?? []
+        events.push(`request:${origins.join(',')}`)
+        if (origins.includes(flow.missingPattern)) granted = true
+        return true
+      })
+      const calls = stubFlowFetch(events)
+
+      const wrapper = mount(App)
+      await flushPromises()
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+
+      // 缺失权限已在挂载时刷新：点击处理必须同步进入 request，不能先 await contains 丢失手势。
+      const pending = flow.run(wrapper)
+      expect(request).toHaveBeenCalledWith({ origins: [flow.missingPattern] })
+      await pending
+      await flushPromises()
+
+      expect(calls).toContain(flow.expectedFetch)
+      const requestIndex = events.findIndex((event) => event.startsWith('request:'))
+      const fetchIndex = events.findIndex((event) => event.startsWith('fetch:'))
+      expect(requestIndex).toBeGreaterThanOrEqual(0)
+      expect(fetchIndex).toBeGreaterThan(requestIndex)
+      expect(flow.feedbackText(wrapper)).not.toContain('站点访问权限')
+    })
+
+    it(`缺权限且被拒时${flow.name}：不发网络请求，给出权限修复提示且不报代理错误`, async () => {
+      await chrome.storage.sync.set({ aiAssistantSettings: flow.settings })
+      const { contains, request } = permissionsMocks()
+      contains.mockImplementation(async (details: { origins?: string[] }) => {
+        const origins = details.origins ?? []
+        return origins.every((origin) => origin !== flow.missingPattern)
+      })
+      request.mockResolvedValue(false)
+      const calls = stubFlowFetch()
+
+      const wrapper = mount(App)
+      await flushPromises()
+      await flow.run(wrapper)
+      await flushPromises()
+
+      expect(request).toHaveBeenCalledWith({ origins: [flow.missingPattern] })
+      expect(calls).toHaveLength(0)
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+      const text = flow.feedbackText(wrapper)
+      expect(text).toContain('站点访问权限')
+      expect(text).toContain('恢复访问权限')
+      expect(text).toContain('chrome://extensions')
+      expect(text).not.toContain('系统代理')
+      expect(text).not.toContain('请求没发出去')
+    })
+  }
+
+  it('网络失败且实际缺少权限时：失败文案改为权限修复提示，不报代理错误', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+    const { contains } = permissionsMocks()
+    // 挂载检查与点击前检查都认为有权限；失败后复查发现权限已被收回。
+    contains.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))))
+
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.find('button[aria-label="测试对话端点"]').trigger('click')
+    await flushPromises()
+
+    const feedback = wrapper.find('.inline-feedback.fail')
+    expect(feedback.exists()).toBe(true)
+    expect(feedback.text()).toContain('站点访问权限')
+    expect(feedback.text()).toContain('恢复访问权限')
+    expect(feedback.text()).toContain('chrome://extensions')
+    expect(feedback.text()).not.toContain('系统代理')
+    expect(feedback.text()).not.toContain('请求没发出去')
+
+    // 复查发现缺失后要同步更新 missingOrigins，顶部恢复入口必须随之出现。
+    const banner = wrapper.find('[role="alert"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('http://127.0.0.1/*')
+  })
+
+  it('挂载后权限被收回：点击测试时实时复查并请求权限', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+    const { contains, request } = permissionsMocks()
+    const missingPattern = 'http://127.0.0.1/*'
+    contains.mockResolvedValue(true)
+    const calls = stubFlowFetch()
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    let granted = false
+    contains.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      return origins.every((origin) => origin !== missingPattern) || granted
+    })
+    request.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      if (origins.includes(missingPattern)) granted = true
+      return true
+    })
+    await wrapper.find('button[aria-label="测试对话端点"]').trigger('click')
+    await flushPromises()
+
+    expect(request).toHaveBeenCalledWith({ origins: [missingPattern] })
+    expect(calls).toContain('http://127.0.0.1:3425/v1/chat/completions')
+  })
+
+  it('点击测试时端点刚被改过：仍会检查并请求新端点的权限', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://old.local:3425/v1', model: 'm-1' },
+    })
+    const { contains, request } = permissionsMocks()
+    const editedPattern = 'http://edited.local/*'
+    let granted = false
+    contains.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      return origins.every((origin) => origin !== editedPattern) || granted
+    })
+    request.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      if (origins.includes(editedPattern)) granted = true
+      return true
+    })
+    const calls = stubFlowFetch()
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await openOptionsPage(wrapper, '服务与方案')
+    await chatField(wrapper, 'input[type="url"]').setValue('http://edited.local:3425/v1')
+    await wrapper.find('button[aria-label="测试对话端点"]').trigger('click')
+    await flushPromises()
+
+    expect(request).toHaveBeenCalledWith({ origins: [editedPattern] })
+    expect(calls).toContain('http://edited.local:3425/v1/chat/completions')
+  })
+
+  it('保存设置后刷新缺失权限：新端点缺权限时立即出现 banner', async () => {
+    const { contains } = permissionsMocks()
+    const missingPattern = 'http://127.0.0.1/*'
+    contains.mockImplementation(async (details: { origins?: string[] }) => {
+      const origins = details.origins ?? []
+      return !origins.includes(missingPattern)
+    })
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await openOptionsPage(wrapper, '服务与方案')
+    await chatField(wrapper, 'input[type="url"]').setValue('http://127.0.0.1:3425/v1')
+    await saveSettingsButton(wrapper).trigger('click')
+    await flushPromises()
+
+    const banner = wrapper.find('[role="alert"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain(missingPattern)
+  })
+
+  it('切到概览 / 服务与方案页时刷新缺失权限', async () => {
+    await chrome.storage.sync.set({
+      aiAssistantSettings: { apiUrl: 'http://127.0.0.1:3425/v1', model: 'm-1' },
+    })
+    const { contains } = permissionsMocks()
+    contains.mockResolvedValue(true)
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    contains.mockResolvedValue(false)
+    await openOptionsPage(wrapper, '服务与方案')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+
+    contains.mockResolvedValue(true)
+    await openOptionsPage(wrapper, '概览')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+})
